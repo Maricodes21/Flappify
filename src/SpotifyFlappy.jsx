@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { playWhoosh, playDeath, playGrade, playMilestone, playMetronome, playMiss, unlockGameAudio, stopSynthesizedBackingTrack } from "./game/sounds";
 import { drawGame } from "./game/renderer";
+import { initialRenderQuality, nextRenderQuality, renderPixelRatio } from "./game/performance";
 import { SetupScreen, LoadingScreen, GameScreen, CalibrationScreen, TasteSetupScreen } from "./screens";
 import AppShell from "./menu/AppShell";
 import MainMenu from "./menu/MainMenu";
@@ -788,7 +789,22 @@ export default function SpotifyFlappy() {
     }
   }, []);
 
+  // A resolved HTMLMediaElement.play() promise does not guarantee the audio
+  // clock is advancing. Keep the countdown visible until real progress.
   const startPreparedLocalPlay = useCallback(async ({ operationId }) => {
+    const confirmClock = async (audio) => {
+      const deadline = performance.now() + 3500;
+      const initialPosition = audio.currentTime;
+      while (operationId === playbackOperationRef.current && performance.now() < deadline) {
+        if (!audio.paused && !audio.seeking && audio.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+            audio.currentTime - initialPosition >= 0.04) {
+          return { position: audio.currentTime * 1000, paused: false };
+        }
+        if (audio.error) break;
+        await delay(30);
+      }
+      return null;
+    };
     const audio = localAudioRef.current;
     if (!audio || operationId !== playbackOperationRef.current) return null;
     try {
@@ -796,14 +812,20 @@ export default function SpotifyFlappy() {
       audio.currentTime = 0;
       audio.volume = Math.max(0, Math.min(1, Number(getSetting("musicVolume", 80)) / 100));
       await audio.play();
-      return { position: (audio.currentTime || 0) * 1000, paused: audio.paused };
+      const confirmed = await confirmClock(audio);
+      if (confirmed) return confirmed;
+      audio.pause();
+      return null;
     } catch (error) {
       console.warn("[Local playback] start failed, attempting recovery", error);
       try {
         audio.muted = false;
         audio.currentTime = 0;
         await audio.play();
-        return { position: (audio.currentTime || 0) * 1000, paused: audio.paused };
+        const confirmed = await confirmClock(audio);
+        if (confirmed) return confirmed;
+        audio.pause();
+        return null;
       } catch (retryError) {
         console.warn("[Local playback] retry also failed", retryError);
         return null;
@@ -1358,6 +1380,17 @@ export default function SpotifyFlappy() {
       viz: Array.from({ length: 28 }, () => ({ h: 3, target: 3 })),
       gt: 0, lastT: 0, shake: 0, slowMo: 0, dFlash: 0, pipesSpawned: 0, songDur: dur,
       musicPaused: false,
+      themeId: getThemeChoice(),
+      visualSettings: {
+        showTrailDots: getSetting("showTrailDots", true),
+        showTrailingLine: getSetting("showTrailingLine", true),
+        showGrades: getSetting("showGrades", true),
+        colorblindMode: getSetting("colorblindMode", false),
+      },
+      renderQuality: initialRenderQuality(
+        getSetting("graphicsQuality", "auto"),
+        typeof window !== "undefined" && (window.matchMedia?.("(pointer: coarse)").matches || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)),
+      ),
       countdownBeats: 3,
       countdownDurationMs: MIN_COUNTDOWN_MS,
       countdownStartedAt: 0,
@@ -1594,7 +1627,7 @@ export default function SpotifyFlappy() {
   useEffect(() => {
     if (screen !== "game") return;
     const canvas = canvasRef.current; if (!canvas) return;
-    const ctx = canvas.getContext("2d"); aliveRef.current = true; initGame();
+    const ctx = canvas.getContext("2d", { alpha: false }); aliveRef.current = true; initGame();
     let viewport = getGameViewport(W, H, false);
     const resizeCanvas = () => {
       const { width, height } = canvas.getBoundingClientRect();
@@ -1602,7 +1635,7 @@ export default function SpotifyFlappy() {
       const style = getComputedStyle(canvas);
       viewport = getGameViewport(width, height, style.getPropertyValue("--stage-fill").trim() === "1",
         Number(style.getPropertyValue("--stage-width")) || W);
-      const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+      const pixelRatio = renderPixelRatio(window.devicePixelRatio || 1, gsRef.current?.renderQuality || "balanced");
       const pixelWidth = Math.round(width * pixelRatio);
       const pixelHeight = Math.round(height * pixelRatio);
       if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
@@ -1615,13 +1648,19 @@ export default function SpotifyFlappy() {
     Object.defineProperty(canvas, '__gameState', { get: () => gsRef.current, configurable: true });
     const TDT = 1000 / 60;
     let audioPollTimer = 0;
+    let perfSamples = 0, averageFrameMs = 16.7, averageDrawMs = 0;
+    let previousFrameTime = 0;
+    const automaticQuality = getSetting("graphicsQuality", "auto") === "auto";
     let frameId = 0;
     let cancelled = false;
     const activeSprite = getActiveSprite();
     const renderFrame = (g, pal, features, phase, paused = false) => {
+      const renderStarted = performance.now();
       const yScale = canvas.height / viewport.height;
       ctx.setTransform(canvas.width / viewport.width, 0, 0, yScale, 0, -viewport.top * yScale);
       drawGame(ctx, g, pal, features, phase, bestRef, paused, activeSprite, albumImgRef.current, viewport);
+      const drawMs = performance.now() - renderStarted;
+      averageDrawMs += (drawMs - averageDrawMs) * 0.04;
     };
 
     const finalizeRun = (g, outcome) => {
@@ -1743,8 +1782,26 @@ export default function SpotifyFlappy() {
     const tick = (now) => {
       if (cancelled || !aliveRef.current) return;
       const g = gsRef.current; if (!g) { frameId = requestAnimationFrame(tick); return; }
+      if (previousFrameTime > 0) {
+        const frameMs = now - previousFrameTime;
+        if (frameMs > 0 && frameMs < 150) {
+          averageFrameMs += (frameMs - averageFrameMs) * 0.04;
+          perfSamples++;
+          if (automaticQuality && perfSamples >= 120 && phaseRef.current === "playing") {
+            const adjusted = nextRenderQuality(g.renderQuality, averageFrameMs, averageDrawMs, perfSamples);
+            if (adjusted !== g.renderQuality) {
+              g.renderQuality = adjusted;
+              resizeCanvas();
+            }
+            perfSamples = 0;
+          }
+        }
+      }
+      previousFrameTime = now;
 
       if (pausedRef.current) {
+        if (g._lastPausedRender && now - g._lastPausedRender < 100) { frameId = requestAnimationFrame(tick); return; }
+        g._lastPausedRender = now;
         renderFrame(g, palRef.current, featRef.current || { tempo: 120, energy: 0.7, key: 7 }, phaseRef.current, true);
         frameId = requestAnimationFrame(tick);
         return;
@@ -1752,6 +1809,8 @@ export default function SpotifyFlappy() {
 
       const cp = phaseRef.current;
       if (cp === "syncing") {
+        if (g._lastSyncRender && now - g._lastSyncRender < 33) { frameId = requestAnimationFrame(tick); return; }
+        g._lastSyncRender = now;
         // Keep the scene still until playback is confirmed; otherwise the bird
         // and obstacles advance while the audio clock is waiting to start.
         g.lastT = now;

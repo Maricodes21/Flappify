@@ -1,5 +1,5 @@
-import { getActiveTheme } from "./ThemeEngine";
-import { getSetting } from "../services/storage";
+import { getThemeById } from "./ThemeEngine";
+
 import { GAME_HEIGHT as H, GAME_WIDTH } from "./dimensions";
 import { calculateFlightAccuracy, calculateRhythmPoints, calculateSongProgress, calculateTotalScore } from "./scoring";
 import { eventXAt, visibleTimeWindow } from "./transport";
@@ -12,7 +12,10 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
   const centerY = top + height / 2;
   const hudY = top + (fill ? 134 : 56);
   const [pr, pgc, pb] = pal.rgb || [29, 185, 84];
-  const theme = getActiveTheme();
+  const theme = getThemeById(g.themeId || "classic");
+  const reducedEffects = g.renderQuality === "low";
+  const balancedEffects = g.renderQuality !== "high";
+  const visualSettings = g.visualSettings || {};
 
   const shx = g.shake * (Math.random() - 0.5);
   const shy = g.shake * (Math.random() - 0.5);
@@ -74,7 +77,7 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
   ctx.globalAlpha = 1;
 
   // Stars
-  g.stars.forEach(s => {
+  (reducedEffects ? g.stars.slice(0, 18) : g.stars).forEach(s => {
     s.tw += 0.02 * s.speed;
     const a = 0.2 + 0.5 * (Math.sin(s.tw) * 0.5 + 0.5) + g.beatFlash * 0.4;
     ctx.globalAlpha = Math.min(1, a);
@@ -107,7 +110,7 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
   // Particles
   g.particles.forEach(p => {
     ctx.globalAlpha = p.life * 0.85;
-    ctx.shadowColor = p.color || pal.bright; ctx.shadowBlur = 6;
+    ctx.shadowColor = p.color || pal.bright; ctx.shadowBlur = reducedEffects ? 0 : 6;
     ctx.fillStyle = p.color || pal.bright;
     ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
     ctx.shadowBlur = 0;
@@ -214,7 +217,7 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
     ? Math.max(0, Math.min(1, (performance.now() - g.visualStartTime) / 500))
     : 1;
 
-  if (g.trailDots && g.trailDots.length > 0 && _dotSpeed > 0 && getSetting("showTrailDots", true) && curPhase === "playing") {
+  if (g.trailDots && g.trailDots.length > 0 && _dotSpeed > 0 && ((visualSettings.showTrailDots ?? true) && !reducedEffects) && curPhase === "playing") {
     const bx = g.bird.x;
     const gt = g.gt || 0;
     const now2 = performance.now();
@@ -385,7 +388,7 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
     // A single restrained rhythm ribbon clarifies the intended flight line
     // without introducing another set of objects that look tappable.
     const upcoming = visible.filter(dot => dot.sx >= bx - 4 && !collected.has(dot.idx));
-    if (upcoming.length && getSetting("showTrailingLine", true)) {
+    if (upcoming.length && (visualSettings.showTrailingLine ?? true)) {
       ctx.save();
       ctx.globalAlpha = 0.24 * _dotLevelFade;
       ctx.strokeStyle = PULSE_COLOR;
@@ -445,6 +448,7 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
 
       // ─ Outer radial glow ─
       const glowAlpha = (0.08 + fill * 0.28 + beatGlow * 0.15) * rightEdgeFade;
+      if (!reducedEffects) {
       const glowGrad  = ctx.createRadialGradient(sx, sy, R * 0.3, sx, sy, R * 3.5);
       glowGrad.addColorStop(0, `rgba(${COLOR_RGB},${glowAlpha})`);
       glowGrad.addColorStop(1, "transparent");
@@ -453,12 +457,13 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
       ctx.arc(sx, sy, R * 3.5, 0, Math.PI * 2);
       ctx.fill();
 
+      }
       // ─ Outer ring ─
       ctx.globalAlpha = (0.5 + fill * 0.4 + beatGlow * 0.1) * rightEdgeFade;
       ctx.strokeStyle = COLOR;
       ctx.lineWidth   = 2 + beatGlow * 1.5;
       ctx.shadowColor = COLOR;
-      ctx.shadowBlur  = 4 + fill * 12 + beatGlow * 8;
+      ctx.shadowBlur  = reducedEffects ? 0 : 4 + fill * 12 + beatGlow * 8;
       ctx.beginPath();
       ctx.arc(sx, sy, R, 0, Math.PI * 2);
       ctx.stroke();
@@ -629,6 +634,11 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
   const vw = W / g.viz.length;
   g.viz.forEach((v, i) => {
     const h = Math.max(3, v.h);
+    if (reducedEffects) {
+      ctx.fillStyle = pal.base;
+      ctx.fillRect(i * vw + 1, H - 68 - h, vw - 2, h);
+      return;
+    }
     const barGrad = ctx.createLinearGradient(0, H - 68, 0, H - 68 - h);
     barGrad.addColorStop(0, `rgba(${pr},${pgc},${pb},0.7)`);
     barGrad.addColorStop(0.6, pal.base);
@@ -691,7 +701,7 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
   }
 
   // ── HUD — Calculated Score (amber = achievement color) ───────────────
-  ctx.shadowColor = "rgba(245,166,35,0.5)"; ctx.shadowBlur = 18;
+  ctx.shadowColor = "rgba(245,166,35,0.5)"; ctx.shadowBlur = reducedEffects ? 0 : 18;
   ctx.fillStyle = "#fff";
   ctx.font = "bold 44px Orbitron, monospace";
   ctx.textAlign = "center";
@@ -713,11 +723,11 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
   // Floating texts
   g.floats.forEach(ft => {
     const gradeMatch = /^(PERFECT|GREAT|GOOD)(?=\b|\s|[+×★])/i.exec(ft.text);
-    if (gradeMatch && !getSetting("showGrades", true)) return;
+    if (gradeMatch && !(visualSettings.showGrades ?? true)) return;
     ctx.globalAlpha = Math.min(1, ft.life);
     ctx.font = `bold ${ft.size}px Orbitron, monospace`;
     ctx.textAlign = "center";
-    const colorblindMode = getSetting("colorblindMode", false);
+    const colorblindMode = (visualSettings.colorblindMode ?? false);
     const gradeColors = { PERFECT: "#56B4E9", GREAT: "#E69F00", GOOD: "#CC79A7" };
     const accessibleColor = gradeMatch && colorblindMode ? gradeColors[gradeMatch[1].toUpperCase()] : null;
     const gradeSymbols = { PERFECT: "●", GREAT: "▲", GOOD: "■" };
@@ -726,7 +736,7 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
       : ft.text;
     ctx.fillStyle = accessibleColor || ft.color;
     ctx.shadowColor = accessibleColor || ft.color;
-    ctx.shadowBlur = 8;
+    ctx.shadowBlur = balancedEffects ? 0 : 8;
     ctx.fillText(label, ft.x, ft.y);
     ctx.shadowBlur = 0;
 
