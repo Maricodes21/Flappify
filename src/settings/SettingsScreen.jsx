@@ -9,6 +9,7 @@ export default function SettingsScreen({ onBack, onCalibrate, onNavigate, onDiff
   const [colorblind, setColorblind] = useState(getSetting("colorblindMode", false));
   const [showTrailDots, setShowTrailDots] = useState(getSetting("showTrailDots", true));
   const [showTrailingLine, setShowTrailingLine] = useState(getSetting("showTrailingLine", true));
+  const [graphicsQuality, setGraphicsQuality] = useState(getSetting("graphicsQuality", "auto"));
   const calibOffset = getCalibration();
   const level = getPlayerLevel();
   const stats = getTotalStats();
@@ -145,6 +146,22 @@ export default function SettingsScreen({ onBack, onCalibrate, onNavigate, onDiff
               type="button" aria-label="Show trail dots" aria-pressed={showTrailDots}
               onClick={() => save("showTrailDots", !showTrailDots, setShowTrailDots)} />
           </SettingRow>
+
+          <SettingRow label="Graphics Quality">
+            <select
+              aria-label="Graphics quality"
+              value={graphicsQuality}
+              onChange={e => save("graphicsQuality", e.target.value, setGraphicsQuality)}
+              style={{ maxWidth: 150, padding: 6, borderRadius: 6, background: "var(--bg-card)", color: "var(--text-primary)", border: "1px solid var(--border-subtle)" }}
+            >
+              <option value="auto">Auto (recommended)</option>
+              <option value="performance">Performance</option>
+              <option value="quality">High Quality</option>
+            </select>
+          </SettingRow>
+          <div style={{ color: "var(--text-dim)", fontSize: 10, padding: "6px 0 10px" }}>
+            Auto adapts graphics on slower phones. Changes apply to the next level.
+          </div>
 
           {/* Customizations */}
           <SectionHeader>CUSTOMIZATIONS</SectionHeader>
