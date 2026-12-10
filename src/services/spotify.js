@@ -1,5 +1,6 @@
 // Spotify API service wrapper
 // Centralizes all Spotify Web API calls
+import { getListeningDayRange, mergeListeningTracks } from "./listeningHistory.js";
 
 const headersFor = (token) => ({ Authorization: `Bearer ${token}` });
 
@@ -115,6 +116,35 @@ export async function getRecentlyPlayed(token, limit = 50) {
   } catch {
     return [];
   }
+}
+
+export async function getTodaysRecentlyPlayed(token, { now = Date.now(), signal } = {}) {
+  const { start, end } = getListeningDayRange(now);
+  const tracks = [];
+  let before = now + 1;
+  // Walk backwards through Spotify's 50-item pages until local midnight.
+  while (before > start) {
+    const response = await fetch(`https://api.spotify.com/v1/me/player/recently-played?limit=50&before=${before}`, {
+      headers: headersFor(token),
+      signal,
+    });
+    if (!response.ok) {
+      const error = new Error(`Spotify listening sync failed (${response.status})`);
+      error.status = response.status;
+      throw error;
+    }
+    const data = await response.json();
+    if (!Array.isArray(data.items)) throw new Error("Spotify returned invalid listening history.");
+    const times = data.items.map(item => Date.parse(item.played_at)).filter(Number.isFinite);
+    tracks.push(...data.items.filter(item => item.track?.id).map(item => ({ ...item.track, played_at: item.played_at })));
+    const oldest = Math.min(...times);
+    if (data.items.length < 50 || !Number.isFinite(oldest) || oldest <= start || oldest >= before) break;
+    before = oldest;
+  }
+  return mergeListeningTracks(tracks).filter(track => {
+    const time = Date.parse(track.played_at);
+    return time >= start && time < end;
+  });
 }
 
 export async function getPlaylistTracks(token, playlistId, limit = 500) {

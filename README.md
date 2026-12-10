@@ -79,7 +79,19 @@ The production build is in `dist/`. Serve the whole directory over HTTPS. In And
 
 To test the local preview in an Android Studio emulator, run `adb reverse tcp:4173 tcp:4173` and open `http://127.0.0.1:4173/` in emulator Chrome. For Spotify sign-in, register that exact redirect URL for the emulator, or the HTTPS app URL including its path for a hosted build. [Spotify redirect URI requirements](https://developer.spotify.com/documentation/web-api/concepts/redirect_uri)
 
+If Spotify reports **No redirect URI** or **Invalid redirect URI**, open **Spotify says “No redirect URI”?** on the connection screen. Add the displayed callback URL to the same Spotify app's **Redirect URIs** in the [Developer Dashboard](https://developer.spotify.com/dashboard) and save. Match the path, capitalization, and trailing slash exactly. Installing the PWA does not register its address with Spotify.
+
+`VITE_SPOTIFY_REDIRECT_URI` sets the callback at build time. For local preview, set it to `http://127.0.0.1:4173/` before building; the development default uses port 5173. Hosted builds ignore a leftover loopback default and use their current entry URL. An explicit callback must share the app's origin so the browser can recover the saved PKCE session. A hosting wrapper may supply `window.__SF_CONFIG__.spotifyRedirectUri` before loading the app to override the build setting. Serve the app at the configured callback path too.
+
 ## Project structure
+
+### Android APK preview
+
+`scripts/build-android.ps1` bundles the current web source and packages a signed Android APK at `releases/Flappyfy-Android.apk`. It uses the installed Android SDK (build tools 36.0.0 and platform 36), Android Studio's JDK, and the project's esbuild executable directly. Run it from PowerShell after `npm ci`. `ANDROID_SDK_ROOT` and `JAVA_HOME` can override the default Windows tool locations.
+
+The APK supports Android 8 or newer. It bundles the game, opens local music through Android's file picker, and saves progress in its WebView. A loopback asset server uses `http://127.0.0.1:5173/`; Spotify authorization opens in the device browser and routes the callback back into the app. Register that exact callback in the Spotify Developer Dashboard. The connection screen also displays it. Spotify account authorization and full catalog playback require device validation; signing and packaging checks alone do not verify them. Local music is the primary offline playback option.
+
+The preview signing key is generated in ignored `android/.signing/preview.p12`. Retain it to install future updates over this preview without uninstalling and losing app data. This preview key is for sideload testing, not a Play Store release. Build intermediates and APKs are ignored by Git.
 
 | Path | Purpose |
 | --- | --- |

@@ -14,6 +14,8 @@ import ThemeSelector from "./settings/ThemeSelector";
 import { getSpriteById } from "./game/sprites";
 import { getBestScore, getSpriteChoice, saveScore, getSetting, saveLastPlayed, getThemeChoice, recordRunProgression, saveImportedTrack, recordDailyListeningTrack } from "./services/storage";
 import { getTopTracks, getUserProfile } from "./services/spotify";
+import { startSpotifyTrack, usesMobileSpotifyStart, advancingTrackPosition } from "./game/spotifyStart";
+import { resolveSpotifyRedirectUri } from "./services/spotifyAuth";
 import { enrichLocalTrackMetadata, getTasteProfiles, getTasteTracks, mergeTasteTracks, normalizeSpotifyTasteTracks, resolveTasteTrackToSpotify, saveTasteProfiles } from "./services/taste";
 import { buildPipeSchedule, computeDifficultyRating, distanceToNearestDownbeat, generateSyntheticAnalysis } from "./game/beatMapper";
 import { analyzeLocalAudio, analyzePreview } from "./game/audioAnalyzer";
@@ -22,6 +24,7 @@ import { saveSetting, getHomeThemeChoice } from "./services/storage";
 import { GAME_HEIGHT as H, GAME_WIDTH as W, PLAYER_X, getGameViewport } from "./game/dimensions";
 import { calculateFlightAccuracy, calculateRating, calculateRhythmAccuracy, calculateRhythmPoints, calculateSongProgress, calculateTotalScore, getScorePoints, RHYTHM_POINTS } from "./game/scoring";
 import { advanceTransportPosition, eventXAt, projectTransportPosition, reconcileTransportAnchor } from "./game/transport";
+import { cueEstimatedChart } from "./game/rhythmMapper";
 import { getCountdownState, shouldCompleteRun } from "./game/runState";
 
 async function genPKCE() {
@@ -50,12 +53,9 @@ function extractPalette(img) {
 }
 
 const PIPE_W = 54, BIRD_R = 15, HIT_R = BIRD_R * 0.80, GRAVITY = 0.55, FLAP_VEL = -9.0;
-const BASE_SPEED = 2.6, BASE_GAP = 175, PIPE_INTERVAL = 105, NEAR_MISS = 5;
+const BASE_SPEED = 2.6, BASE_GAP = 175, NEAR_MISS = 5;
 const MAX_PARTICLES = 300, MAX_UP_VEL = FLAP_VEL * 1.5, TAP_COOLDOWN = 180;
 const SPOTIFY_START_TIMEOUT_MS = 12000;
-const SPOTIFY_WARMUP_TIMEOUT_MS = 20000;
-const SPOTIFY_WARMUP_POSITION_MS = 1500;
-const SPOTIFY_START_ADVANCE_MS = 40;
 const MIN_COUNTDOWN_MS = 3000;
 const SPOTIFY_COUNTDOWN_LEAD_MS = 120;
 const DISABLE_PIPE_COLLISION = false; // pipes kill the player normally
@@ -102,7 +102,7 @@ function getBootAuth() {
     const nativeAuth = window.__SF_AUTH__;
     const browserAuth = JSON.parse(sessionStorage.getItem(SPOTIFY_SESSION_KEY) || "null");
     return [nativeAuth, browserAuth].find(auth => (
-      auth?.accessToken && auth?.clientId && auth?.expiresAt > Date.now()
+      auth?.accessToken && auth?.clientId && (auth.expiresAt > Date.now() || auth.refreshToken)
     )) || null;
   } catch {
     return null;
@@ -124,13 +124,11 @@ function reportSpotifyPlayback(status, details = {}) {
 const DEFAULT_SPOTIFY_CLIENT_ID = "9866081b7994432ca3ff709f75e26173";
 
 function getRedirectUri() {
-  if (window.__spotifyRedirectUri) return window.__spotifyRedirectUri;
-  const current = new URL("./", location.href);
-  const configured = import.meta.env.VITE_SPOTIFY_REDIRECT_URI?.trim();
-  if (!configured) return current.href;
-  const redirect = new URL(configured);
-  const isLoopback = host => host === "127.0.0.1" || host === "[::1]";
-  return isLoopback(redirect.hostname) && redirect.origin !== current.origin ? current.href : redirect.href;
+  return resolveSpotifyRedirectUri({
+    href: location.href,
+    configuredUri: import.meta.env.VITE_SPOTIFY_REDIRECT_URI,
+    runtimeUri: window.__spotifyRedirectUri || window.__SF_CONFIG__?.spotifyRedirectUri,
+  });
 }
 
 export default function SpotifyFlappy() {
@@ -139,6 +137,10 @@ export default function SpotifyFlappy() {
   const configuredClientId = window.__SF_CONFIG__?.spotifyClientId?.trim() || import.meta.env.VITE_SPOTIFY_CLIENT_ID?.trim() || DEFAULT_SPOTIFY_CLIENT_ID;
   const [clientId, setClientId] = useState(() => bootAuthRef.current?.clientId || configuredClientId || localStorage.getItem("sf_client_id") || DEFAULT_SPOTIFY_CLIENT_ID);
   const [token, setToken] = useState(bootAuthRef.current?.accessToken || null);
+  const spotifyAccessTokenRef = useRef(token);
+  spotifyAccessTokenRef.current = token;
+  const spotifySignedIn = Boolean(token);
+  const spotifySessionGeneration = useRef(0);
   const [refreshToken, setRefreshToken] = useState(bootAuthRef.current?.refreshToken || null);
   const [tokenExpiresAt, setTokenExpiresAt] = useState(bootAuthRef.current?.expiresAt || 0);
   const [selPl, setSelPl] = useState(null);
@@ -236,7 +238,8 @@ export default function SpotifyFlappy() {
         }, 150);
         const timeout = setTimeout(() => {
           if (!cancelled) {
-            setAudioPrepMessage("SPOTIFY PLAYER NOT READY · CHECK CONNECTION");
+            setIsAudioReady(true);
+            setAudioPrepMessage("SPOTIFY PLAYER NOT READY · TAP TO RECONNECT");
           }
         }, 20000);
         return () => { cancelled = true; clearInterval(interval); clearTimeout(timeout); };
@@ -256,6 +259,9 @@ export default function SpotifyFlappy() {
   const lastPlaybackPausedRef = useRef(null);
   const playbackStateRef = useRef(null);
   const playbackOperationRef = useRef(0);
+  const spotifyAllowedRef = useRef(false);
+  const pendingPauseRef = useRef(null);
+  const beatCueRef = useRef(null);
   const resumePendingRef = useRef(false);
   const diffRef = useRef("normal"), trackRef = useRef(null), songDurRef = useRef(210);
   const pausedRef = useRef(false), calibrationRef = useRef(0);
@@ -280,7 +286,11 @@ export default function SpotifyFlappy() {
   // Fetch user profile after login
   useEffect(() => {
     if (!token) return;
-    getUserProfile(token).then(p => setUserProfile(p));
+    let active = true;
+    getUserProfile(token).then(profile => {
+      if (active && profile) setUserProfile(profile);
+    });
+    return () => { active = false; };
   }, [token]);
 
   useEffect(() => {
@@ -320,6 +330,7 @@ export default function SpotifyFlappy() {
   }, []);
 
   const applySpotifyAuth = useCallback((auth) => {
+    spotifySessionGeneration.current += 1;
     setToken(auth.accessToken);
     setRefreshToken(auth.refreshToken || null);
     setTokenExpiresAt(auth.expiresAt);
@@ -344,6 +355,7 @@ export default function SpotifyFlappy() {
 
   const refreshAccessToken = useCallback(async () => {
     if (!refreshToken || !clientId) return false;
+    const generation = spotifySessionGeneration.current;
     const response = await fetch("https://accounts.spotify.com/api/token", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -355,6 +367,7 @@ export default function SpotifyFlappy() {
     });
     if (!response.ok) throw new Error(`Spotify token refresh failed (${response.status})`);
     const data = await response.json();
+    if (generation !== spotifySessionGeneration.current) return false;
     if (!data.access_token) throw new Error("Spotify token refresh returned no access token");
     applySpotifyAuth({
       accessToken: data.access_token,
@@ -413,20 +426,40 @@ export default function SpotifyFlappy() {
     }
   }, []);
 
+  // A new start waits for any stop already sent to the shared SDK player.
+  const stopSpotify = useCallback(() => {
+    spotifyAllowedRef.current = false;
+    const player = playerRef.current;
+    if (!player) return Promise.resolve();
+    if (!pendingPauseRef.current) {
+      pendingPauseRef.current = player.pause().catch(() => {}).finally(() => {
+        pendingPauseRef.current = null;
+      });
+    }
+    return pendingPauseRef.current;
+  }, []);
+
   // Auto-pause on visibility change
   useEffect(() => {
     const handleVisibility = () => {
-      if (document.hidden && phaseRef.current === "playing") {
+      if (!document.hidden) return;
+      if (["syncing", "countdown", "playing"].includes(phaseRef.current)) {
         playbackOperationRef.current += 1;
-        setPaused(true);
-        pausedRef.current = true;
+        if (phaseRef.current === "playing") {
+          setPaused(true);
+          pausedRef.current = true;
+        } else {
+          gsRef.current.syncMessage = "AUDIO START INTERRUPTED";
+          gsRef.current.syncDetail = "TAP TO RETRY";
+          setPhase("sync-error");
+        }
         localAudioRef.current?.pause();
-        if (playerRef.current) playerRef.current.pause();
+        void stopSpotify();
       }
     };
     document.addEventListener("visibilitychange", handleVisibility);
     return () => document.removeEventListener("visibilitychange", handleVisibility);
-  }, []);
+  }, [stopSpotify, setPhase]);
 
   // OAuth callback
   useEffect(() => {
@@ -441,6 +474,7 @@ export default function SpotifyFlappy() {
     try { pendingLogin = JSON.parse(localStorage.getItem(SPOTIFY_LOGIN_KEY) || "null"); } catch {}
     history.replaceState({}, "", location.pathname);
     if (!pendingLogin || pendingLogin.state !== params.get("state") || pendingLogin.expiresAt <= Date.now()) {
+      if (getBootAuth()) return;
       setSpotifyAuthError("This Spotify login session expired. Start the connection again.");
       setScreen("setup");
       return;
@@ -473,6 +507,8 @@ export default function SpotifyFlappy() {
           expiresAt,
         });
         setSpotifyAuthError("");
+        // The first browser Back after OAuth stays on the clean game URL.
+        if (usesMobileSpotifyStart(navigator)) history.pushState({ flappyfyHome: true }, "", location.pathname);
         setScreen("menu");
       })
       .catch(error => {
@@ -480,7 +516,7 @@ export default function SpotifyFlappy() {
         setSpotifyAuthError(/invalid authorization code/i.test(message)
           ? "Spotify's one-time login code was already used or expired. Start the connection again."
           : message);
-        setScreen("setup");
+        if (!getBootAuth()) setScreen("setup");
       });
   }, [applySpotifyAuth]);
 
@@ -509,16 +545,16 @@ export default function SpotifyFlappy() {
         scope: "playlist-read-private user-library-read streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state user-top-read user-read-currently-playing user-read-recently-played",
         code_challenge_method: "S256", code_challenge: c, state });
       location.href = `https://accounts.spotify.com/authorize?${p}`;
-    } catch {
-      setSpotifyAuthError("Spotify sign-in could not start. Check the redirect URI and allow site storage, then try again.");
+    } catch (error) {
+      setSpotifyAuthError(error?.message || "Spotify sign-in could not start. Allow site storage, then try again.");
     }
   };
 
   // Playback SDK
   useEffect(() => {
-    if (!token) return;
+    if (!spotifySignedIn) return;
     const init = () => { if (!window.Spotify || playerRef.current) return;
-      const p = new window.Spotify.Player({ name: "Spotify Flappy", getOAuthToken: cb => cb(token), volume: 0.8 });
+      const p = new window.Spotify.Player({ name: "Spotify Flappy", getOAuthToken: cb => cb(spotifyAccessTokenRef.current), volume: 0.8 });
       p.addListener("ready", ({ device_id }) => {
         deviceIdRef.current = device_id;
         reportSpotifyPlayback("ready", { deviceId: device_id });
@@ -539,6 +575,8 @@ export default function SpotifyFlappy() {
       p.addListener("player_state_changed", (state) => {
         if (!state) return;
         playbackStateRef.current = state;
+        if (p !== playerRef.current) return;
+        if (!state.paused && !spotifyAllowedRef.current) void stopSpotify();
         if (state.paused === lastPlaybackPausedRef.current) return;
         lastPlaybackPausedRef.current = state.paused;
         reportSpotifyPlayback(state.paused ? "paused" : "playing", {
@@ -554,12 +592,18 @@ export default function SpotifyFlappy() {
     window.onSpotifyWebPlaybackSDKReady = init;
     window.onSpotifyPlayerAPIReady = init;
     if (window.Spotify) init();
-    return () => { if (playerRef.current) { playerRef.current.disconnect(); playerRef.current = null; } };
-  }, [token]);
+    return () => {
+      delete window.onSpotifyWebPlaybackSDKReady;
+      delete window.onSpotifyPlayerAPIReady;
+      deviceIdRef.current = null;
+      playerRef.current?.disconnect();
+      playerRef.current = null;
+    };
+  }, [spotifySignedIn, stopSpotify]);
 
-  const waitForPlaybackState = useCallback(async (player, predicate, operationId, timeoutMs = SPOTIFY_START_TIMEOUT_MS, pollIntervalMs = 150) => {
+  const waitForPlaybackState = useCallback(async (player, predicate, operationId, timeoutMs = SPOTIFY_START_TIMEOUT_MS, pollIntervalMs = 150, signal) => {
     const deadline = performance.now() + timeoutMs;
-    while (performance.now() < deadline && operationId === playbackOperationRef.current) {
+    while (!signal?.aborted && performance.now() < deadline && operationId === playbackOperationRef.current) {
       try {
         const state = await player.getCurrentState();
         if (operationId !== playbackOperationRef.current) return null;
@@ -572,18 +616,25 @@ export default function SpotifyFlappy() {
   }, []);
 
   const preparePlay = useCallback(async (uri, operationId) => {
-    const d = deviceIdRef.current;
     const player = playerRef.current;
     if (!token) {
       reportSpotifyPlayback("start-blocked", { reason: "missing-token" });
       return null;
     }
-    if (!d || !player) {
+    if (!player) {
       reportSpotifyPlayback("start-blocked", { reason: "player-not-ready" });
       return null;
     }
 
     try {
+      if (!deviceIdRef.current) {
+        await player.connect();
+        const deadline = performance.now() + 3000;
+        while (!deviceIdRef.current && operationId === playbackOperationRef.current && performance.now() < deadline) await delay(100);
+      }
+      const d = deviceIdRef.current;
+      await pendingPauseRef.current;
+      if (!d || operationId !== playbackOperationRef.current) return null;
       const previousState = await player.getCurrentState();
       if (operationId !== playbackOperationRef.current) return null;
       if (previousState && !previousState.paused) {
@@ -591,7 +642,7 @@ export default function SpotifyFlappy() {
           positionMs: previousState.position,
           trackUri: getPlaybackTrackUri(previousState),
         });
-        await player.pause();
+        await stopSpotify();
         const pausedState = await waitForPlaybackState(
           player,
           state => Boolean(state?.paused),
@@ -605,130 +656,51 @@ export default function SpotifyFlappy() {
       }
 
       if (operationId !== playbackOperationRef.current) return null;
+      if (player.setVolume && !usesMobileSpotifyStart(navigator)) {
+        await player.setVolume(Math.max(0, Math.min(1, Number(getSetting("musicVolume", 80)) / 100))).catch(() => {});
+      }
       reportSpotifyPlayback("prepared", { deviceId: d, trackUri: uri });
       return { operationId, uri, deviceId: d };
     } catch (error) {
       reportSpotifyPlayback("prepare-error", { message: error?.message || String(error) });
       return null;
     }
-  }, [token, waitForPlaybackState]);
+  }, [token, waitForPlaybackState, stopSpotify]);
 
-  const startPreparedPlay = useCallback(async ({ uri, operationId }) => {
+  const startPreparedPlay = useCallback(async ({ uri, operationId, deviceId }) => {
     const player = playerRef.current;
-    if (!player || operationId !== playbackOperationRef.current) return null;
-    try {
-      reportSpotifyPlayback("resuming-warmed-track", { trackUri: uri });
-      await player.resume();
-      let firstPlayingPosition = null;
-      const startedState = await waitForPlaybackState(
-        player,
-        state => {
-          if (!state || state.paused || getPlaybackTrackUri(state) !== uri || !Number.isFinite(state.position)) {
-            firstPlayingPosition = null;
-            return false;
-          }
-          if (firstPlayingPosition === null || state.position < firstPlayingPosition) {
-            firstPlayingPosition = state.position;
-          }
-          return state.position - firstPlayingPosition >= SPOTIFY_START_ADVANCE_MS;
-        },
-        operationId,
-        SPOTIFY_START_TIMEOUT_MS,
-        50,
-      );
-      if (!startedState) {
-        reportSpotifyPlayback("start-timeout", { trackUri: uri });
-        return null;
-      }
-      reportSpotifyPlayback("synced", { positionMs: startedState.position, trackUri: uri });
-      return startedState;
-    } catch (error) {
-      reportSpotifyPlayback("start-error", { message: error?.message || String(error) });
-      return null;
-    }
+    const isCurrent = () => operationId === playbackOperationRef.current;
+    await pendingPauseRef.current;
+    if (!player || !isCurrent()) return null;
+    spotifyAllowedRef.current = true;
+    return startSpotifyTrack({
+      requestStart: signal => fetch(`https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(deviceId)}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${spotifyAccessTokenRef.current}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ uris: [uri], position_ms: 0 }),
+        signal,
+      }),
+      confirmPlayback: signal => waitForPlaybackState(player, advancingTrackPosition(uri, performance.now()), operationId, SPOTIFY_START_TIMEOUT_MS, 50, signal),
+      isCurrent,
+    });
   }, [waitForPlaybackState]);
 
-  // Force Spotify to fetch and decode the selected track before showing the
-  // countdown. Starting playback only after the countdown makes a cold track
-  // buffer during the first gameplay frames, which looks like a game reset.
-  const warmPreparedPlay = useCallback(async ({ uri, operationId, deviceId }) => {
-    const player = playerRef.current;
-    const d = deviceId || deviceIdRef.current;
-    if (!player || !token || !d || operationId !== playbackOperationRef.current) return false;
-
-    try {
-      const targetVol = Math.max(0, Math.min(1, Number(getSetting("musicVolume", 80)) / 100));
-      const restoreVolume = () => typeof player.setVolume === "function"
-        ? player.setVolume(targetVol).catch(() => {})
-        : Promise.resolve();
-      const stopWarmup = async () => {
-        if (operationId !== playbackOperationRef.current) {
-          await restoreVolume();
-          return;
-        }
-        try { await player.pause(); } catch {}
-        try { await player.seek(0); } catch {}
-        await restoreVolume();
-      };
-      if (typeof player.setVolume === "function") await player.setVolume(0);
-      if (operationId !== playbackOperationRef.current) {
-        await restoreVolume();
-        return false;
+  const startLocalAudio = useCallback(async (audio, operationId) => {
+    const isCurrent = () => operationId === playbackOperationRef.current && audio === localAudioRef.current;
+    if (!audio || !isCurrent()) return null;
+    const deadline = performance.now() + SPOTIFY_START_TIMEOUT_MS;
+    const initialTime = audio.currentTime;
+    let failed = false;
+    audio.play().catch(() => { failed = true; });
+    while (isCurrent() && !failed && performance.now() < deadline) {
+      if (!audio.paused && !audio.seeking && audio.currentTime - initialTime >= 0.04) {
+        return { position: audio.currentTime * 1000, paused: false };
       }
-      const response = await fetch(`https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(d)}`, {
-        method: "PUT",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ uris: [uri], position_ms: 0 }),
-      });
-      if (!response.ok) {
-        reportSpotifyPlayback("warmup-api-error", { statusCode: response.status });
-        await stopWarmup();
-        return false;
-      }
-
-      const warmedState = await waitForPlaybackState(
-        player,
-        state => Boolean(state && !state.paused && getPlaybackTrackUri(state) === uri && state.position >= SPOTIFY_WARMUP_POSITION_MS),
-        operationId,
-        SPOTIFY_WARMUP_TIMEOUT_MS,
-      );
-      if (!warmedState || operationId !== playbackOperationRef.current) {
-        reportSpotifyPlayback("warmup-timeout", { trackUri: uri });
-        await stopWarmup();
-        return false;
-      }
-
-      await player.pause();
-      if (operationId !== playbackOperationRef.current) {
-        await restoreVolume();
-        return false;
-      }
-      await player.seek(0);
-      const resetState = await waitForPlaybackState(
-        player,
-        state => Boolean(state && state.paused && getPlaybackTrackUri(state) === uri && state.position <= 100),
-        operationId,
-        4000,
-      );
-      if (!resetState) {
-        reportSpotifyPlayback("warmup-reset-timeout", { trackUri: uri });
-        await stopWarmup();
-        return false;
-      }
-      await restoreVolume();
-      reportSpotifyPlayback("warmed", { trackUri: uri, bufferedPositionMs: warmedState.position });
-      return true;
-    } catch (error) {
-      reportSpotifyPlayback("warmup-error", { message: error?.message || String(error) });
-      if (operationId === playbackOperationRef.current) {
-        try { await player.pause(); } catch {}
-        try { await player.seek(0); } catch {}
-      }
-      const targetVol = Math.max(0, Math.min(1, Number(getSetting("musicVolume", 80)) / 100));
-      if (typeof player.setVolume === "function") await player.setVolume(targetVol).catch(() => {});
-      return false;
+      await delay(40);
     }
-  }, [token, waitForPlaybackState]);
+    if (isCurrent()) audio.pause();
+    return null;
+  }, []);
 
   const prepareLocalPlay = useCallback(async (operationId) => {
     const source = trackRef.current?.localAudioUrl;
@@ -741,97 +713,35 @@ export default function SpotifyFlappy() {
       audio.dataset.source = source;
       localAudioRef.current = audio;
     }
-    audio.muted = false;
-    audio.volume = Math.max(0, Math.min(1, Number(getSetting("musicVolume", 80)) / 100));
+    // Prime this element inside the launch gesture on browsers that gate play().
+    audio.pause();
+    if (audio.error) audio.load();
     audio.currentTime = 0;
-    if (audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
-      await new Promise((resolve) => {
-        const cleanup = () => {
-          audio.removeEventListener("canplay", onReady);
-          audio.removeEventListener("error", onError);
-          clearTimeout(timeoutId);
-        };
-        const onReady = () => { cleanup(); resolve(); };
-        const onError = () => { cleanup(); resolve(); };
-        const timeoutId = setTimeout(() => { cleanup(); resolve(); }, 10_000);
-        audio.addEventListener("canplay", onReady, { once: true });
-        audio.addEventListener("error", onError, { once: true });
-        try { audio.load(); } catch {}
-      });
-    }
+    audio.muted = true;
+    audio.volume = Math.max(0, Math.min(1, Number(getSetting("musicVolume", 80)) / 100));
+    const primed = await startLocalAudio(audio, operationId);
     if (operationId !== playbackOperationRef.current) return null;
-    if (audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return null;
-    return { provider: "local", operationId };
-  }, []);
-
-  const warmLocalPlay = useCallback(async (operationId) => {
-    const audio = localAudioRef.current;
-    if (!audio || operationId !== playbackOperationRef.current) return false;
-    try {
-      audio.pause();
-      audio.currentTime = 0;
-      audio.muted = true;
-      await audio.play();
-      const deadline = performance.now() + 7000;
-      while (audio.currentTime < 0.5 && performance.now() < deadline && operationId === playbackOperationRef.current) {
-        await delay(40);
-      }
-      const warmed = audio.currentTime >= 0.5;
-      audio.pause();
-      audio.currentTime = 0;
-      audio.muted = false;
-      return warmed && operationId === playbackOperationRef.current;
-    } catch (error) {
-      try { audio.pause(); audio.currentTime = 0; audio.muted = false; } catch {}
-      console.warn("[Local playback] warmup failed", error);
-      return false;
-    }
-  }, []);
-
-  const startPreparedLocalPlay = useCallback(async ({ operationId }) => {
-    const audio = localAudioRef.current;
-    if (!audio || operationId !== playbackOperationRef.current) return null;
-    try {
-      audio.muted = false;
-      audio.currentTime = 0;
-      audio.volume = Math.max(0, Math.min(1, Number(getSetting("musicVolume", 80)) / 100));
-      await audio.play();
-      return { position: (audio.currentTime || 0) * 1000, paused: audio.paused };
-    } catch (error) {
-      console.warn("[Local playback] start failed, attempting recovery", error);
-      try {
-        audio.muted = false;
-        audio.currentTime = 0;
-        await audio.play();
-        return { position: (audio.currentTime || 0) * 1000, paused: audio.paused };
-      } catch (retryError) {
-        console.warn("[Local playback] retry also failed", retryError);
-        return null;
-      }
-    }
-  }, []);
+    audio.pause();
+    audio.currentTime = 0;
+    audio.muted = false;
+    return primed;
+  }, [startLocalAudio]);
 
   const resumePlay = useCallback(async () => {
-    if (trackRef.current?.playbackProvider === "local") {
-      const audio = localAudioRef.current;
-      if (!audio) return null;
-      try {
-        await audio.play();
-        return { position: audio.currentTime * 1000, paused: audio.paused };
-      } catch {
-        return null;
-      }
-    }
+    const operationId = ++playbackOperationRef.current;
+    if (localAudioRef.current) return startLocalAudio(localAudioRef.current, operationId);
     const player = playerRef.current;
     if (!player) return null;
-    const operationId = ++playbackOperationRef.current;
+    await pendingPauseRef.current;
+    if (operationId !== playbackOperationRef.current) return null;
+    spotifyAllowedRef.current = true;
     const expectedUri = trackRef.current?.uri || null;
     try {
       reportSpotifyPlayback("resuming", { trackUri: expectedUri });
       await player.resume();
       const resumedState = await waitForPlaybackState(
         player,
-        state => Boolean(state && !state.paused && (!expectedUri || getPlaybackTrackUri(state) === expectedUri)),
+        advancingTrackPosition(expectedUri),
         operationId,
         6000,
       );
@@ -848,61 +758,14 @@ export default function SpotifyFlappy() {
       reportSpotifyPlayback("resume-error", { message: error?.message || String(error) });
       return null;
     }
-  }, [waitForPlaybackState]);
+  }, [startLocalAudio, waitForPlaybackState]);
 
-  const pausePlay = useCallback(async () => {
-    const operationId = ++playbackOperationRef.current;
+  const pausePlay = useCallback(() => {
+    playbackOperationRef.current += 1;
     stopSynthesizedBackingTrack();
-    if (localAudioRef.current) {
-      try { localAudioRef.current.pause(); } catch {}
-    }
-    const player = playerRef.current;
-    if (!player) return true;
-    try {
-      reportSpotifyPlayback("pausing");
-      await player.pause();
-      let pausedState = await waitForPlaybackState(
-        player,
-        state => Boolean(state?.paused),
-        operationId,
-        2500,
-      );
-
-      // A disconnected/inactive device reports null and is already safe. If a
-      // live state is still playing, retry once and require confirmation.
-      if (!pausedState) {
-        const latestState = await player.getCurrentState();
-        if (!latestState) {
-          reportSpotifyPlayback("paused-confirmed", { stateAvailable: false });
-          return true;
-        }
-        if (!latestState.paused) {
-          await player.pause();
-          pausedState = await waitForPlaybackState(
-            player,
-            state => Boolean(state?.paused),
-            operationId,
-            2500,
-          );
-        } else {
-          pausedState = latestState;
-        }
-      }
-
-      if (!pausedState) {
-        reportSpotifyPlayback("pause-timeout");
-        return false;
-      }
-      reportSpotifyPlayback("paused-confirmed", {
-        positionMs: pausedState.position,
-        trackUri: getPlaybackTrackUri(pausedState),
-      });
-      return true;
-    } catch (error) {
-      reportSpotifyPlayback("pause-error", { message: error?.message || String(error) });
-      return false;
-    }
-  }, [waitForPlaybackState]);
+    localAudioRef.current?.pause();
+    return stopSpotify();
+  }, [stopSpotify]);
 
   const beginLaunch = useCallback(() => {
     const pendingGame = gsRef.current;
@@ -961,7 +824,7 @@ export default function SpotifyFlappy() {
 
       if (provider === "local") {
         const prepared = await prepareLocalPlay(operationId);
-        if (gsRef.current !== pendingGame || operationId !== playbackOperationRef.current) return;
+        if (!isCurrent()) return;
         if (!prepared) {
           pendingGame.syncMessage = "LOCAL AUDIO UNAVAILABLE";
           pendingGame.syncDetail = "CHECK THE FILE AND TAP TO RETRY";
@@ -969,18 +832,8 @@ export default function SpotifyFlappy() {
           return;
         }
 
-        pendingGame.syncMessage = "PREPARING LOCAL AUDIO";
-        pendingGame.syncDetail = "CHECKING PLAYBACK BEFORE THE RUN…";
-        if (!(await warmLocalPlay(operationId))) {
-          if (gsRef.current !== pendingGame || operationId !== playbackOperationRef.current) return;
-          pendingGame.syncMessage = "LOCAL AUDIO ISN'T READY YET";
-          pendingGame.syncDetail = "CHECK THE FILE AND TAP TO RETRY";
-          setPhase("sync-error");
-          return;
-        }
-
-        startedState = await runCountdown(() => startPreparedLocalPlay({ operationId }));
-        if (gsRef.current !== pendingGame || operationId !== playbackOperationRef.current) return;
+        startedState = await runCountdown(() => startLocalAudio(localAudioRef.current, operationId));
+        if (!isCurrent()) return;
         if (!startedState || startedState.paused) {
           pendingGame.syncMessage = "LOCAL AUDIO DIDN'T START";
           pendingGame.syncDetail = "TAP TO RETRY PLAYBACK";
@@ -989,15 +842,8 @@ export default function SpotifyFlappy() {
         }
       } else {
         const prepared = await preparePlay(uri, operationId);
-        if (gsRef.current !== pendingGame || operationId !== playbackOperationRef.current) return;
-        if (prepared) {
-          pendingGame.syncMessage = "BUFFERING YOUR TRACK";
-          pendingGame.syncDetail = "FIRST PLAY CAN TAKE A MOMENT…";
-        }
-
-        const trackWarmed = prepared ? await warmPreparedPlay(prepared) : false;
-        if (gsRef.current !== pendingGame || operationId !== playbackOperationRef.current) return;
-        if (!trackWarmed) {
+        if (!isCurrent()) return;
+        if (!prepared) {
           pendingGame.syncMessage = "TRACK ISN'T READY YET";
           pendingGame.syncDetail = "CHECK SPOTIFY CONNECTION AND TAP TO RETRY";
           setPhase("sync-error");
@@ -1006,24 +852,35 @@ export default function SpotifyFlappy() {
 
         startedState = await runCountdown(() => startPreparedPlay(prepared), SPOTIFY_COUNTDOWN_LEAD_MS);
 
-        if (gsRef.current !== pendingGame || operationId !== playbackOperationRef.current) return;
+        if (!isCurrent()) return;
 
         // A playable preview can recover from a Spotify SDK start failure.
         if (!startedState) {
-          try { await playerRef.current?.pause(); } catch {}
-          if (gsRef.current !== pendingGame || operationId !== playbackOperationRef.current) return;
+          await stopSpotify();
+          if (!isCurrent()) return;
           if (trackRef.current?.preview_url) {
             try {
               const previewAudio = new Audio(trackRef.current.preview_url);
               previewAudio.volume = Math.max(0, Math.min(1, Number(getSetting("musicVolume", 80)) / 100));
-              await previewAudio.play();
-              if (gsRef.current !== pendingGame || operationId !== playbackOperationRef.current) {
-                previewAudio.pause();
-                return;
-              }
               localAudioRef.current = previewAudio;
-              startedState = { position: previewAudio.currentTime * 1000, paused: previewAudio.paused };
+              startedState = await startLocalAudio(previewAudio, operationId);
+              if (!isCurrent()) return;
+              if (startedState && Number.isFinite(previewAudio.duration)) {
+                const f = featRef.current;
+                const clip = generateSyntheticAnalysis(f?.tempo || 120, previewAudio.duration);
+                const map = buildPipeSchedule(clip, f, diffRef.current, DIFF[diffRef.current], BASE_GAP, trackRef.current.id);
+                Object.assign(pendingGame, {
+                  beatDots: map.beatDots, pipeSchedule: map.schedule, beats: map.beats, barStarts: map.barStarts,
+                  rhythmStart: map.rhythmStart, waitingForCue: true, isPreview: true,
+                  gravity: map.physics.gravity, flapVelocity: map.physics.flapVelocity, pulseDuration: map.pulseDuration,
+                });
+                pendingGame.songDur = previewAudio.duration;
+                pendingGame.milestones = [0.25, 0.5, 0.75].map(fraction => fraction * previewAudio.duration);
+              }
             } catch (err) {
+              if (!isCurrent()) return;
+              localAudioRef.current?.pause();
+              startedState = null;
               console.warn("[beginLaunch] preview playback failed:", err);
             }
           }
@@ -1036,7 +893,7 @@ export default function SpotifyFlappy() {
         }
       }
 
-      if (gsRef.current !== pendingGame || operationId !== playbackOperationRef.current) return;
+      if (!isCurrent()) return;
       const positionSeconds = (startedState?.position || 0) / 1000;
       const now = performance.now();
       audioSyncRef.current = {
@@ -1050,8 +907,15 @@ export default function SpotifyFlappy() {
       pendingGame.bird.vy = 0;
       pendingGame.musicPaused = false;
       setPhase("playing");
-    })();
-  }, [prepareLocalPlay, preparePlay, setPhase, startPreparedLocalPlay, startPreparedPlay, warmLocalPlay, warmPreparedPlay]);
+    })().catch(error => {
+      if (operationId !== playbackOperationRef.current) return;
+      void pausePlay();
+      pendingGame.syncMessage = "AUDIO DIDN’T START";
+      pendingGame.syncDetail = "TAP TO RETRY PLAYBACK";
+      console.warn("[playback] Could not start track", error);
+      setPhase("sync-error");
+    });
+  }, [prepareLocalPlay, preparePlay, setPhase, startLocalAudio, startPreparedPlay, pausePlay, stopSpotify]);
 
   const pickTrack = async (t, context = null) => {
     playbackOperationRef.current += 1;
@@ -1064,6 +928,7 @@ export default function SpotifyFlappy() {
     setNextJourneyTrack(null);
     setChartAnalysis(null);
     chartAnalysisRef.current = null;
+    beatCueRef.current = null;
     setTrack(t); trackRef.current = t; songDurRef.current = (t.duration_ms || 210000) / 1000;
     recordDailyListeningTrack(t);
     const savedBestScore = getScorePoints(getBestScore(t.id)) ?? 0;
@@ -1083,12 +948,7 @@ export default function SpotifyFlappy() {
     try {
       const fullDur = songDurRef.current || 210;
 
-      // ── Strategy: Full local file → preview → Spotify data → synthetic ──
-      // Local files are analyzed across their complete duration.
-      // Catalog tracks use whatever lightweight timing data is available.
-      // Priority 2: Try Spotify audio-analysis API (likely 403 since Nov 2024)
-      // Priority 3: Pure synthetic generation from estimated BPM
-
+      // Only a full-track map can place the opening beat on the song timeline.
       let f = null;  // features
       let a = null;  // analysis
       let analysisDetails = null;
@@ -1097,11 +957,12 @@ export default function SpotifyFlappy() {
         setLoadMsg("Mapping the complete audio file...");
         try {
           const result = await analyzeLocalAudio(t.localAudioUrl, fullDur);
-          if (result.analysis?.meta?.method !== "full_track_analysis" || result.analysis.beats.length < 5) {
+          if (result.analysis?.meta?.method !== "full_track_analysis") {
             throw new Error("The complete file could not be decoded for analysis.");
           }
           f = result.features;
           a = result.analysis;
+          songDurRef.current = a.meta.analyzedDuration;
           analysisDetails = {
             source: "local-full-track",
             label: "FULL AUDIO MAP",
@@ -1112,30 +973,10 @@ export default function SpotifyFlappy() {
         } catch (localError) {
           console.warn("[audioAnalyzer] Local analysis failed:", localError.message);
         }
-      } else if (t.preview_url) {
-        // Try preview URL analysis first (works regardless of Spotify API status)
-        setLoadMsg("Detecting beats from audio...");
-        try {
-          const result = await analyzePreview(t.preview_url, fullDur);
-          f = result.features;
-          a = result.analysis;
-          const previewDetectedBeats = result.analysis?.meta?.method === "preview_analysis";
-          analysisDetails = {
-            source: previewDetectedBeats ? "preview-analysis" : "preview-estimate",
-            label: previewDetectedBeats ? "PREVIEW-DERIVED MAP" : "PREVIEW-ESTIMATED MAP",
-            detail: previewDetectedBeats
-              ? "Beat timing detected from the available preview and extrapolated across the song"
-              : "Tempo estimated from the available preview; beat timing is generated",
-            trackDerived: true,
-          };
-          console.log(`[audioAnalyzer] BPM: ${f.tempo}, beats: ${a.beats.length}, method: ${a.meta?.method}`);
-        } catch (previewErr) {
-          console.warn("[audioAnalyzer] Preview analysis failed:", previewErr.message);
-        }
       }
 
-      // Fallback: try Spotify API (may return 403 since deprecation)
-      if (!a && token && !isLocalTrack) {
+      // Prefer absolute beat times for the selected recording.
+      if (token && !isLocalTrack) {
         setLoadMsg("Fetching audio data...");
         try {
           const [fr, ar] = await Promise.all([
@@ -1171,8 +1012,29 @@ export default function SpotifyFlappy() {
         }
       }
 
+      if (!a && !isLocalTrack && t.preview_url) {
+        setLoadMsg("Detecting beats from audio...");
+        try {
+          const result = await analyzePreview(t.preview_url, fullDur);
+          f = result.features;
+          a = result.analysis;
+          const previewDetectedBeats = result.analysis?.meta?.method === "preview_analysis";
+          analysisDetails = {
+            source: previewDetectedBeats ? "preview-analysis" : "preview-estimate",
+            label: previewDetectedBeats ? "PREVIEW-DERIVED MAP" : "PREVIEW-ESTIMATED MAP",
+            detail: previewDetectedBeats
+              ? "Beat timing detected from the available preview and extrapolated across the song"
+              : "Tempo estimated from the available preview; beat timing is generated",
+            trackDerived: true,
+          };
+          console.log(`[audioAnalyzer] BPM: ${f.tempo}, beats: ${a.beats.length}, method: ${a.meta?.method}`);
+        } catch (previewErr) {
+          console.warn("[audioAnalyzer] Preview analysis failed:", previewErr.message);
+        }
+      }
+
       // Final fallback: pure synthetic generation
-      if (!f) f = { tempo: 120, energy: 0.7, key: 7, danceability: 0.5, valence: 0.5 };
+      if (!f) f = { tempo: a?.track?.tempo || 120, energy: 0.7, key: 7, danceability: 0.5, valence: 0.5 };
       if (!a) {
         setLoadMsg("Generating rhythm map...");
         a = generateSyntheticAnalysis(f.tempo || 120, fullDur);
@@ -1299,6 +1161,7 @@ export default function SpotifyFlappy() {
   }, []);
 
   const handleLogout = useCallback(() => {
+    spotifySessionGeneration.current += 1;
     setToken(null);
     setRefreshToken(null);
     setTokenExpiresAt(0);
@@ -1308,6 +1171,36 @@ export default function SpotifyFlappy() {
     sessionStorage.removeItem(SPOTIFY_SESSION_KEY);
     postNativeMessage({ type: "spotify-logout" });
   }, []);
+
+  useEffect(() => {
+    if (!usesMobileSpotifyStart(navigator)) return;
+    const goHome = event => {
+      if (screen === "menu") return;
+      event.preventDefault();
+      setPaused(false);
+      pausedRef.current = false;
+      setPhase("idle");
+      setScreen("menu");
+    };
+    const restoreSession = event => {
+      if (!event.persisted) return;
+      const auth = getBootAuth();
+      if (auth && auth.accessToken !== spotifyAccessTokenRef.current) {
+        applySpotifyAuth(auth);
+        setScreen("menu");
+      } else if (!auth && spotifyAccessTokenRef.current) {
+        handleLogout();
+      }
+    };
+    window.addEventListener("flappyfy:back", goHome);
+    window.addEventListener("popstate", goHome);
+    window.addEventListener("pageshow", restoreSession);
+    return () => {
+      window.removeEventListener("flappyfy:back", goHome);
+      window.removeEventListener("popstate", goHome);
+      window.removeEventListener("pageshow", restoreSession);
+    };
+  }, [screen, applySpotifyAuth, handleLogout, setPhase]);
 
   // Init game
   const initGame = useCallback(() => {
@@ -1348,10 +1241,8 @@ export default function SpotifyFlappy() {
       timingWindows: pipeData.timingWindows || { perfect: 0.075, great: 0.14, good: 0.21 },
       // Schedule-based pipe spawning
       pipeSchedule, scheduleIdx: 0,
-      // Legacy fallback fields
-      pipeTimer: 0, pipeInterval: Math.max(70, PIPE_INTERVAL - energy * 20),
-      beats, beatIdx: 0, beatsPerPipe: Math.max(2, Math.round(4 - energy * 2)), beatCounter: 0,
-      beatPhase: 0, beatInterval: (60 / bpm) * 60, beatFlash: 0,
+      rhythmStart: pipeData.rhythmStart, waitingForCue: pipeData.estimated,
+      beats, beatIdx: 0, beatFlash: 0,
       dropEffect: 0, drops, dropIdx: 0, sections, secIdx: 0,
       barStarts: barStarts || [],
       milestones: [dur * .25, dur * .5, dur * .75], mileIdx: 0,
@@ -1388,6 +1279,7 @@ export default function SpotifyFlappy() {
       _lastCheckedDotIdx: 0, // for miss detection scan
       runFinalized: false,
     };
+    if (pipeData.estimated && beatCueRef.current !== null) cueEstimatedChart(gsRef.current, beatCueRef.current);
     audioSyncRef.current = { lastPollTime: 0, lastPosition: 0, polling: false };
   }, []);
 
@@ -1412,7 +1304,14 @@ export default function SpotifyFlappy() {
       resumePendingRef.current = true;
       setResumePending(true);
       setPauseFeedback(trackRef.current?.playbackProvider === "local" ? "SYNCING LOCAL AUDIO…" : "SYNCING SPOTIFY…");
-      const resumedState = await resumePlay();
+      const resuming = resumePlay();
+      const operationId = playbackOperationRef.current;
+      const resumedState = await resuming;
+      if (operationId !== playbackOperationRef.current) {
+        resumePendingRef.current = false;
+        setResumePending(false);
+        return;
+      }
       if (resumedState) {
         const now = performance.now();
         audioSyncRef.current = {
@@ -1428,6 +1327,7 @@ export default function SpotifyFlappy() {
         setPaused(false);
         pausedRef.current = false;
       } else {
+        void pausePlay();
         setPauseFeedback(`${trackRef.current?.playbackProvider === "local" ? "AUDIO" : "SPOTIFY"} ISN'T READY — TAP RESUME TO RETRY`);
       }
       resumePendingRef.current = false;
@@ -1448,7 +1348,7 @@ export default function SpotifyFlappy() {
 
     if (p === "idle" || p === "sync-error") {
       if (p === "idle" && !isAudioReady) return;
-      if (p === "sync-error") initGame();
+      initGame();
       void unlockGameAudio();
       beginLaunch();
     }
@@ -1456,6 +1356,14 @@ export default function SpotifyFlappy() {
       // no sound during countdown
     }
     else if (p === "playing") {
+      const game = gsRef.current;
+      if (!game) return;
+      if (game.waitingForCue) {
+        if (!game.isPreview) beatCueRef.current = game.gt;
+        cueEstimatedChart(game, game.gt);
+        return;
+      }
+      if (!game.beatDots.length || game.gt < game.beatDots[0].time - game.timingWindows.good) return;
       const now = performance.now();
       if (now - lastFlapTimeRef.current < TAP_COOLDOWN) return;
       lastFlapTimeRef.current = now;
@@ -1643,14 +1551,14 @@ export default function SpotifyFlappy() {
       g.flightAccuracy = flightAccuracy;
       g.rating = rating;
       g.cleared = cleared;
-      g.isNewBest = totalScore > bestRef.current;
+      g.isNewBest = !g.isPreview && totalScore > bestRef.current;
       if (g.isNewBest) {
         bestRef.current = totalScore;
         setBest(totalScore);
       }
 
       const selectedTrack = trackRef.current;
-      if (selectedTrack) {
+      if (selectedTrack && !g.isPreview) {
         const difficultyRating = diffRatingRef.current;
         const isLocalTrack = selectedTrack.playbackProvider === "local";
         const persistentAlbum = isLocalTrack ? {
@@ -1782,6 +1690,16 @@ export default function SpotifyFlappy() {
       }
 
       if (shouldCompleteRun(cp, g.gt, g.songDur, g.runFinalized)) {
+        if (g.waitingForCue || (g.cueApplied && !g.beatDots.length)) {
+          void pausePlay();
+          g.syncMessage = "TRACK ENDED BEFORE THE FIRST TARGET";
+          g.syncDetail = "RETRY AND TAP WHEN THE BEAT STARTS";
+          beatCueRef.current = null;
+          setPhase("sync-error");
+          renderFrame(g, pal, f, "sync-error");
+          frameId = requestAnimationFrame(tick);
+          return;
+        }
         finalizeRun(g, "completed");
         renderFrame(g, pal, f, "completed");
         frameId = requestAnimationFrame(tick);
@@ -1791,8 +1709,17 @@ export default function SpotifyFlappy() {
       g.shake *= Math.pow(0.85, adt);
       g.slowMo = Math.max(0, g.slowMo - rawDt / 1000); g.dFlash *= Math.pow(0.9, adt);
 
-      g.beatPhase += adt; const onBeat = g.beatPhase >= g.beatInterval;
-      if (onBeat) { g.beatPhase -= g.beatInterval; g.beatFlash = Math.max(g.beatFlash, 0.25); g.viz.forEach(v => { v.target = 8 + Math.random() * 52 * (f.energy || .7); }); }
+      let onBeat = false;
+      if (cp === "playing" && !g.waitingForCue && g.gt >= g.rhythmStart) {
+        while (g.beatIdx < g.beats.length && g.gt >= g.beats[g.beatIdx]) {
+          g.beatIdx++;
+          onBeat = true;
+        }
+      }
+      if (onBeat) {
+        g.beatFlash = Math.max(g.beatFlash, 0.25);
+        g.viz.forEach(v => { v.target = 8 + Math.random() * 52 * (f.energy || .7); });
+      }
       g.beatFlash *= Math.pow(0.87, adt);
       g.viz.forEach(v => { v.h += (v.target - v.h) * .2 * adt; v.target = Math.max(3, v.target * Math.pow(.91, adt)); });
       g.bird.pulse *= Math.pow(0.88, adt);
@@ -1836,7 +1763,7 @@ export default function SpotifyFlappy() {
 
       // ── Drop Sequence (visual-only) ─────────────────────────
       // The schedule-based pipes continue uninterrupted through drops.
-      if (g.drops.length > 0 && g.dropIdx < g.drops.length) {
+      if (!g.waitingForCue && g.gt >= g.rhythmStart && g.dropIdx < g.drops.length) {
         const nextDrop = g.drops[g.dropIdx];
         const timeUntilDrop = nextDrop - g.gt;
 
@@ -1853,6 +1780,7 @@ export default function SpotifyFlappy() {
       }
 
       while (g.dropIdx < g.drops.length && g.gt >= g.drops[g.dropIdx]) {
+        if (g.waitingForCue || g.gt < g.rhythmStart) { g.dropIdx++; continue; }
         g.dropEffect = 1; g.shake = 6; g.dropIdx++;
         g.dropReadyShown = false;
         // Visual burst — particles + shockwave only
@@ -1883,7 +1811,15 @@ export default function SpotifyFlappy() {
 
       // Physics
       if (cp === "playing") {
-        g.bird.vy += (g.gravity ?? GRAVITY) * adt; g.bird.y += g.bird.vy * adt;
+        const firstDot = g.beatDots[0];
+        // Hold level flight until the first target or a successful early tap.
+        if (g.waitingForCue || !firstDot || (g.gt < firstDot.time && !g._collectedDots.has(0))) {
+          g.bird.y = firstDot?.y ?? H / 2;
+          g.bird.vy = 0;
+        } else {
+          g.bird.vy += (g.gravity ?? GRAVITY) * adt;
+          g.bird.y += g.bird.vy * adt;
+        }
         g.bird.angle = Math.max(-30, Math.min(72, g.bird.vy * 4.2));
 
         if (g.bird.y - BIRD_R < 0) {
@@ -1894,7 +1830,7 @@ export default function SpotifyFlappy() {
         g.bird.trail.push({ x: g.bird.x, y: g.bird.y }); if (g.bird.trail.length > 12) g.bird.trail.shift();
 
         // Pipe spawning — schedule-based (rhythm-driven, beat-optimal path)
-        if (g.pipeSchedule && g.pipeSchedule.length > 0) {
+        if (!g.waitingForCue && g.gt >= g.rhythmStart) {
           const cameraLead = Math.max(0, viewport.width - W) / (g.speed * 60);
           while (g.scheduleIdx < g.pipeSchedule.length && g.gt + cameraLead >= g.pipeSchedule[g.scheduleIdx].time) {
             const entry = g.pipeSchedule[g.scheduleIdx];
@@ -1909,20 +1845,6 @@ export default function SpotifyFlappy() {
             });
             g.pipesSpawned++;
             g.scheduleIdx++;
-          }
-        } else {
-          // Fallback: legacy timer-based spawning
-          let spawnPipe = false;
-          if (g.beats.length > 0) {
-            while (g.beatIdx < g.beats.length && g.gt >= g.beats[g.beatIdx]) { g.beatIdx++; g.beatCounter++;
-              if (g.beatCounter >= g.beatsPerPipe) { g.beatCounter = 0; spawnPipe = true; } }
-          } else { g.pipeTimer += adt; if (g.pipeTimer >= g.pipeInterval) { g.pipeTimer = 0; spawnPipe = true; } }
-          if (spawnPipe) {
-            const gentleBonus = g.pipesSpawned < 5 ? 1.3 - g.pipesSpawned * 0.06 : 1.0;
-            const pipeGap = g.gap * gentleBonus;
-            const gy = 90 + Math.random() * (H - 180 - pipeGap - 90);
-            g.pipes.push({ x: W + 24, gy, gap: pipeGap, passed: false, graded: false, beatGlow: 0 });
-            g.pipesSpawned++;
           }
         }
 
@@ -1969,7 +1891,7 @@ export default function SpotifyFlappy() {
         // ── Dot Miss Detection ─────────────────────────────
         // Scan for dots that have scrolled past the bird and weren't collected.
         // Missing a dot resets the rhythm streak (soft penalty).
-        if (g.beatDots && g.beatDots.length > 0) {
+        if (!g.waitingForCue && g.beatDots.length > 0) {
           const missThreshold = g.gt - (g.timingWindows?.good || 0.21);
           while (g._lastCheckedDotIdx < g.beatDots.length) {
             const dot = g.beatDots[g._lastCheckedDotIdx];
@@ -2003,9 +1925,6 @@ export default function SpotifyFlappy() {
         if (g.beatShield > 0) {
           g.beatShield -= rawDt / 1000;
         }
-
-        // Advance beat index for beat flash sync
-        while (g.beatIdx < g.beats.length && g.gt >= g.beats[g.beatIdx]) { g.beatIdx++; }
 
         g.pipes.forEach(p => {
           p.x = p.hitTime != null
@@ -2115,6 +2034,10 @@ export default function SpotifyFlappy() {
     <SetupScreen
       login={login}
       authError={spotifyAuthError}
+      redirectInfo={(() => {
+        try { return { uri: getRedirectUri() }; }
+        catch (error) { return { error: error.message }; }
+      })()}
       onBack={() => setScreen("menu")}
       userProfile={userProfile}
       isConnected={Boolean(token)}

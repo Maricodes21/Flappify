@@ -1,5 +1,6 @@
 ﻿import { useEffect, useRef, useState, useMemo, useCallback } from "react";
-import { getPlaylists, getPlaylistTracks, getTopTracks, getRecentlyPlayed } from "../services/spotify";
+import { getPlaylists, getPlaylistTracks, getTopTracks } from "../services/spotify";
+import useDailyListening from "../hooks/useDailyListening";
 import { getScorePoints } from "../game/scoring";
 import {
   getBestScore,
@@ -13,7 +14,6 @@ import {
   saveImportedTrack,
   saveLocalPlaylist,
   startOrResumeJourney,
-  getDailyListeningTracks,
   isBlockedItem,
 } from "../services/storage";
 import { SpotifyIcon } from "../screens";
@@ -153,8 +153,7 @@ export default function MainMenu({
   const [loadingPlaylists, setLoadingPlaylists] = useState(Boolean(token));
   const [localPlaylists, setLocalPlaylists] = useState(() => getLocalPlaylists());
   const [importedTracks, setImportedTracks] = useState(() => getImportedTracks());
-  const [dailyRoundupTracks, setDailyRoundupTracks] = useState(() => getDailyListeningTracks());
-  const [loadingDaily, setLoadingDaily] = useState(Boolean(token));
+  const { tracks: dailyRoundupTracks, syncing: loadingDaily, syncedAt: dailySyncedAt, error: dailySyncError, sync: syncDailyListening } = useDailyListening(token, userProfile?.id);
   const [lastPlayed, setLastPlayed] = useState(null);
   const [progression, setProgression] = useState(() => getProgressionOverview());
   const fileInputRef = useRef(null);
@@ -166,7 +165,6 @@ export default function MainMenu({
     setLastPlayed(getLastPlayed());
     setLocalPlaylists(getLocalPlaylists());
     setImportedTracks(getImportedTracks());
-    setDailyRoundupTracks(getDailyListeningTracks());
   }, []);
 
   useEffect(() => {
@@ -183,7 +181,6 @@ export default function MainMenu({
     if (token) {
       setLoadingQuickTracks(true);
       setLoadingPlaylists(true);
-      setLoadingDaily(true);
 
       getTopTracks(token, "short_term", 6)
         .then(res => { setQuickTracks(res); setLoadingQuickTracks(false); })
@@ -199,28 +196,11 @@ export default function MainMenu({
           setSpotifyPlaylists([]);
           setLoadingPlaylists(false);
         });
-
-      getRecentlyPlayed(token, 50)
-        .then(recent => {
-          const localDaily = getDailyListeningTracks();
-          const combined = [...localDaily];
-          (recent || []).forEach(t => {
-            if (!combined.some(c => c.id === t.id)) combined.push(t);
-          });
-          setDailyRoundupTracks(combined);
-          setLoadingDaily(false);
-        })
-        .catch(() => {
-          setDailyRoundupTracks(getDailyListeningTracks());
-          setLoadingDaily(false);
-        });
     } else {
       setQuickTracks([]);
       setSpotifyPlaylists([]);
       setLoadingPlaylists(false);
       setLoadingQuickTracks(false);
-      setDailyRoundupTracks(getDailyListeningTracks());
-      setLoadingDaily(false);
     }
   }, [token]);
 
@@ -310,9 +290,11 @@ export default function MainMenu({
   };
 
   const handleOpenDailyRoundup = () => {
-    const list = dailyRoundupTracks.length > 0
-      ? dailyRoundupTracks
-      : (importedTracks.length > 0 ? importedTracks : []);
+    if (dailyRoundupTracks.length === 0) {
+      fileInputRef.current?.click();
+      return;
+    }
+    const list = dailyRoundupTracks;
     const playlistObj = {
       id: "daily-roundup",
       name: `DAILY ROUNDUP • ${new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" })}`,
@@ -399,9 +381,9 @@ export default function MainMenu({
           <div>
             <h1>FLAPPYFY</h1>
           </div>
-          <button className="profile-chip" onClick={() => onNavigate("settings")} aria-label="Open settings">
-            {userProfile?.images?.[0]?.url ? <img src={userProfile.images[0].url} alt="" /> : <span>{userProfile ? "S" : "L"}</span>}
-            <small>{userProfile?.display_name || "LOCAL PLAYER"}</small>
+          <button className="profile-chip" onClick={() => onNavigate("settings")} aria-label={userProfile ? `Open settings for ${userProfile.display_name || userProfile.id || "Spotify"}` : "Open settings"}>
+            {userProfile?.images?.[0]?.url ? <img src={userProfile.images[0].url} alt="" /> : <span>{(userProfile?.display_name || userProfile?.id || (userProfile ? "S" : "L"))[0]}</span>}
+            <small>{userProfile?.display_name || userProfile?.id || (userProfile ? "SPOTIFY" : "LOCAL PLAYER")}</small>
           </button>
         </header>
 
@@ -472,15 +454,34 @@ export default function MainMenu({
           <div className="paired-cards-grid">
             {/* Daily Roundup Card */}
             <div className="paired-card-item">
-              <div className="section-heading-row">
+              <div className="section-heading-row daily-roundup-heading">
                 <div className="playlist-heading-group">
                   <h2 id="daily-roundup-heading">DAILY ROUNDUP</h2>
                   <span className="playlist-stars" aria-hidden="true">★★★★</span>
                 </div>
-                <span className="daily-roundup-badge">TODAY'S MIX</span>
+                <div className="daily-roundup-controls">
+                  <span className="daily-roundup-badge">TODAY'S MIX</span>
+                  {token && <button
+                    type="button"
+                    className="daily-sync-button"
+                    onClick={syncDailyListening}
+                    disabled={loadingDaily || !userProfile?.id}
+                    aria-busy={loadingDaily}
+                    aria-label="Sync today's listening with Spotify"
+                    title="Refresh today's Spotify listening history"
+                  >
+                    <span aria-hidden="true">↻</span> {loadingDaily ? "SYNCING…" : "SYNC"}
+                  </button>}
+                </div>
               </div>
 
-              {loadingDaily ? (
+              {token && <p className={`daily-sync-status ${dailySyncError ? "daily-sync-status--error" : ""}`} role="status" aria-live="polite">
+                {dailySyncError || (loadingDaily ? "Syncing Spotify listening…" : dailySyncedAt
+                  ? `Spotify synced ${new Date(dailySyncedAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`
+                  : "Sync Spotify to update today's songs.")}
+              </p>}
+
+              {loadingDaily && dailyRoundupTracks.length === 0 ? (
                 <div className="daily-roundup-loading">
                   <span className="spin-slow" style={{ fontSize: 20 }}>🎵</span>
                   <small>GATHERING TODAY'S SONGS...</small>

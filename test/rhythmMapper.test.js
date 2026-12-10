@@ -2,12 +2,37 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { generateSyntheticAnalysis } from "../src/game/beatMapper.js";
 import { GAME_HEIGHT, GAME_WIDTH, getGameViewport } from "../src/game/dimensions.js";
-import { buildPlayablePulses, buildRhythmSchedule, deriveRhythmPhysics } from "../src/game/rhythmMapper.js";
+import { buildPlayablePulses, buildRhythmSchedule, cueEstimatedChart, deriveRhythmPhysics } from "../src/game/rhythmMapper.js";
 
 test("the web game uses a deterministic 16:9 landscape world", () => {
   assert.equal(GAME_WIDTH, 960);
   assert.equal(GAME_HEIGHT, 540);
   assert.equal(GAME_WIDTH / GAME_HEIGHT, 16 / 9);
+});
+
+test("isolated intro attacks leave room to glide until a recurring beat arrives", () => {
+  const times = [0.4, 3.2, ...Array.from({ length: 24 }, (_, i) => 8 + i / 2)];
+  const analysis = { beats: times.map(start => ({ start, confidence: 0.9 })) };
+  const map = buildRhythmSchedule(analysis, { tempo: 120 }, "normal", {}, 175);
+  assert.equal(map.rhythmStart, 8);
+  assert.ok(map.beatDots.length && map.schedule.length);
+  assert.ok(map.beatDots.every(dot => dot.time >= 8 + map.approachTime));
+  assert.ok(map.schedule.every(pipe => pipe.spawnTime >= 8));
+  const quiet = buildRhythmSchedule({ beats: [] }, {}, "normal", {}, 175);
+  assert.equal(quiet.rhythmStart, Infinity);
+  assert.deepEqual(quiet.beatDots, []);
+  assert.deepEqual(quiet.schedule, []);
+});
+
+test("an estimated chart starts on the player's cue and keeps its gates on playable dots", () => {
+  const map = buildRhythmSchedule(generateSyntheticAnalysis(120, 30), { tempo: 120 }, "normal", {}, 175);
+  const game = { ...map, pipeSchedule: map.schedule, songDur: 30, waitingForCue: true };
+  cueEstimatedChart(game, 12);
+  assert.equal(game.waitingForCue, false);
+  assert.equal(game.rhythmStart, 12);
+  assert.ok(game.beatDots[0].time >= 12 + map.approachTime);
+  assert.ok(game.beatDots.at(-1).time < 30);
+  for (const gate of game.pipeSchedule) assert.equal(gate.hitTime, game.beatDots[gate.targetDotIndex].time);
 });
 
 test("the touch camera fills portrait, tablet, and wide landscape without stretching the world", () => {

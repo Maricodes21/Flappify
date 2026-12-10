@@ -947,8 +947,9 @@ html, body, #root {
 }
 @media (max-width: 520px) {
   .home-screen { padding: 18px 14px; }
-  .profile-chip small { display: none; }
-  .profile-chip { padding-right: 5px; }
+  .profile-chip { min-width: 0; max-width: 46%; }
+  .profile-chip img, .profile-chip > span { flex-shrink: 0; }
+  .profile-chip small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; letter-spacing: 0; color: inherit; }
   .section-heading-row>small { display: none; }
   .progress-panel { gap: 12px; }
   .rank-stats { gap: 7px; }
@@ -1468,6 +1469,34 @@ input[type="range"]::-moz-range-thumb {
 .daily-roundup-section {
   margin-top: 24px;
 }
+.daily-roundup-heading { flex-wrap: wrap; }
+.daily-roundup-controls { flex-wrap: wrap; }
+.daily-sync-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1.5px solid var(--text-primary, #2b231c);
+  border-radius: 99px;
+  background: var(--bg-card, #fbf6ec);
+  color: var(--text-primary, #2b231c);
+  font: 800 10px var(--font-music);
+  letter-spacing: 0.7px;
+  cursor: pointer;
+}
+.daily-sync-button span { font-size: 18px; line-height: 1; }
+.daily-sync-button:hover:not(:disabled) { box-shadow: var(--paper-shadow-sm); }
+.daily-sync-button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.daily-sync-button:disabled { opacity: 0.65; cursor: default; }
+.daily-sync-status {
+  margin: 0 0 6px;
+  color: var(--text-muted);
+  font: 500 10px/1.5 var(--font-music);
+}
+.daily-sync-status--error { color: var(--text-primary, #2b231c); }
+@media (pointer: coarse) { .daily-sync-button { min-height: 44px; } }
 .daily-roundup-badge {
   font-family: var(--font-display);
   font-size: 8.5px;

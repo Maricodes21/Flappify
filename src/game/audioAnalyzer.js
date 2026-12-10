@@ -20,6 +20,7 @@ export async function analyzePreview(previewUrl, fullDurationSec, fallbackBpm = 
   let detectedBeats = [];
   let energyProfile = [];
   let sections = [];
+  let analyzedDuration = fullDurationSec;
 
   try {
     // Fetch and decode the preview audio
@@ -35,6 +36,7 @@ export async function analyzePreview(previewUrl, fullDurationSec, fallbackBpm = 
     const channelData = audioBuffer.getChannelData(0);
     const sampleRate = audioBuffer.sampleRate;
     const duration = audioBuffer.duration;
+    analyzedDuration = duration;
 
     // Step 1: Detect tempo (BPM) from onset energy
     detectedBpm = detectTempo(channelData, sampleRate);
@@ -50,6 +52,7 @@ export async function analyzePreview(previewUrl, fullDurationSec, fallbackBpm = 
 
   } catch (err) {
     console.warn("[audioAnalyzer] Preview analysis failed, using synthetic fallback:", err.message);
+    if (options.fullTrack) throw err;
     // Fall through — we'll use fallbackBpm with the synthetic extrapolation
   }
 
@@ -60,7 +63,7 @@ export async function analyzePreview(previewUrl, fullDurationSec, fallbackBpm = 
       detectedBeats,
       energyProfile,
       sections,
-      fullDurationSec,
+      analyzedDuration,
     )
     : extrapolateFullSong(
       detectedBpm || fallbackBpm,
@@ -206,16 +209,6 @@ function detectBeats(channelData, sampleRate, bpm) {
         lastBeatTime = time;
       }
     }
-  }
-
-  // If we got very few beats, fall back to a regular grid
-  if (beats.length < 5) {
-    const gridBeats = [];
-    const duration = channelData.length / sampleRate;
-    for (let t = beatDur; t < duration; t += beatDur) {
-      gridBeats.push({ start: t, confidence: 0.6 });
-    }
-    return gridBeats;
   }
 
   return beats;

@@ -7,6 +7,7 @@
     <meta name="theme-color" content="#050508" />
     <title>Flappyfy — Your music, your run</title>
     <link rel="manifest" href="%BASE_URL%manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="%BASE_URL%icon-192.png" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23050508'/%3E%3Cpath d='M18 38c7-18 17-20 28-12-6 1-10 4-12 9 5-1 9 0 12 3-11 9-20 9-28 0Z' fill='%2300f0ff'/%3E%3Ccircle cx='40' cy='27' r='3' fill='%23050508'/%3E%3C/svg%3E" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -15,6 +16,13 @@
   <body>
     <div id="root"></div>
     <script>
+      // Keep the Spotify callback stable across both GitHub Pages entry URLs.
+      if (location.origin === 'https://maricodes21.github.io' && /^\/Flappify(?:\/|$)/.test(location.pathname)) {
+        window.__SF_CONFIG__ = {
+          ...window.__SF_CONFIG__,
+          spotifyRedirectUri: 'https://maricodes21.github.io/Flappify/',
+        };
+      }
       window.onSpotifyWebPlaybackSDKReady = window.onSpotifyWebPlaybackSDKReady || function () {};
     </script>
     <script async src="https://sdk.scdn.co/spotify-player.js"></script>

@@ -134,7 +134,7 @@ export function createOrResumeJourney(inputState, playlist, tracks, timestamp = 
   const state = clone(inputState || createEmptyProgression());
   ensureWeekly(state, timestamp);
   let journey = state.journeys[playlist.id];
-  if (!journey) {
+  if (!journey || (!journey.tracks.length && tracks.length)) {
     journey = {
       id: playlist.id,
       name: playlist.name,

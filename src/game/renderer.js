@@ -344,7 +344,22 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
   ctx.globalAlpha = 1;
   ctx.globalCompositeOperation = "source-over";
 
-  if (g.beatDots && g.beatDots.length > 0 && _dotSpeed > 0 && curPhase === "playing") {
+  if (curPhase === "playing" && (g.waitingForCue || g.gt < g.rhythmStart)) {
+    if (getSetting("showTrailingLine", true)) {
+      ctx.strokeStyle = "rgba(102,231,255,0.3)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(g.bird.x, g.bird.y);
+      ctx.lineTo(W, g.bird.y);
+      ctx.stroke();
+    }
+    if (g.waitingForCue) {
+      ctx.fillStyle = "#fff";
+      ctx.textAlign = "center";
+      ctx.font = "bold 16px Space Mono, monospace";
+      ctx.fillText("Tap when the beat starts", W / 2, g.bird.y - 52);
+    }
+  } else if (g.beatDots && g.beatDots.length > 0 && _dotSpeed > 0 && curPhase === "playing") {
     const bx = g.bird.x;
     const gt = g.gt || 0;
     const now = performance.now();
@@ -797,7 +812,7 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
       ctx.font = "12px Space Mono, monospace";
       ctx.fillStyle = `rgba(${pr},${pgc},${pb},0.78)`;
       const waitingMs = g.lastT - g.countdownStartedAt - countdownDuration;
-      ctx.fillText(g.countdownHolding && waitingMs > 250 ? "SYNCING MUSIC…" : "MUSIC READY", W / 2, centerY + 68);
+      ctx.fillText(g.countdownHolding && waitingMs > 250 ? "SYNCING MUSIC…" : "GET READY", W / 2, centerY + 68);
     }
     ctx.restore();
   }
@@ -848,7 +863,8 @@ export function drawGame(ctx, g, pal, f, curPhase, bestRef, isPaused, activeSpri
     ctx.font = "900 36px Orbitron, monospace";
     ctx.shadowColor = resultGlow; ctx.shadowBlur = 28;
     ctx.fillStyle = resultColor;
-    ctx.fillText(completed ? "LEVEL CLEARED" : "GAME OVER", W / 2, centerY - 140);
+    const completionTitle = g.isPreview ? "PREVIEW COMPLETE" : "LEVEL CLEARED";
+    ctx.fillText(completed ? completionTitle : "GAME OVER", W / 2, centerY - 140);
     ctx.shadowBlur = 0;
 
     const totalScore = g.totalScore || 0;

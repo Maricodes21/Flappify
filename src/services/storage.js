@@ -1,5 +1,6 @@
 // Local storage service for persisting scores, settings, and preferences
 import { getScorePoints, POINTS_SCORE_VERSION } from "../game/scoring.js";
+import { getLocalDayKey, getListeningDayRange, getListenedAt, mergeListeningTracks } from "./listeningHistory.js";
 import {
   applyJourneyTrackClear,
   applyTrackResult,
@@ -158,6 +159,11 @@ export function getProgression() {
 function serializeJourneyTrack(track) {
   return {
     id: track.id,
+    ...(track.playbackProvider === "local" && {
+      playbackProvider: "local",
+      localAudioUrl: track.localAudioUrl,
+      localFileName: track.localFileName,
+    }),
     uri: track.uri,
     name: track.name,
     duration_ms: track.duration_ms,
@@ -169,7 +175,8 @@ function serializeJourneyTrack(track) {
 }
 
 export function startOrResumeJourney(playlist, tracks) {
-  const snapshot = tracks.filter(track => track?.id && track?.uri).map(serializeJourneyTrack);
+  const snapshot = tracks.filter(track => track?.id && (track.uri || (track.playbackProvider === "local" && track.localAudioUrl)))
+    .map(serializeJourneyTrack);
   const update = createOrResumeJourney(getProgression(), playlist, snapshot);
   saveProgression(update.state);
   return update.journey;
@@ -366,43 +373,75 @@ export function getCompletedRuns() {
 }
 
 // --- Daily Listening Tracks (Daily Roundup) ---
-export function recordDailyListeningTrack(track) {
+export function recordDailyListeningTrack(track, now = Date.now()) {
   if (!track || !track.id) return [];
   try {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getLocalDayKey(now);
     const keyName = key(`daily_${today}`);
     const raw = localStorage.getItem(keyName);
     const list = raw ? JSON.parse(raw) : [];
-    const filtered = list.filter(t => t.id !== track.id);
-    const updated = [{ ...track, recordedAt: Date.now() }, ...filtered].slice(0, 50);
+    const updated = mergeListeningTracks([{ ...track, recordedAt: now }], Array.isArray(list) ? list : []);
     localStorage.setItem(keyName, JSON.stringify(updated));
     return updated;
   } catch { return []; }
 }
 
-export function getDailyListeningTracks(days = 3) {
+export function getDailyListeningTracks(days = 1, now = Date.now()) {
+  const { start, end } = getListeningDayRange(now, days);
+  const dates = new Set();
+  // Include legacy UTC buckets, then filter by the actual listening timestamp.
+  for (const date = new Date(start); date.getTime() < end; date.setDate(date.getDate() + 1)) {
+    dates.add(getLocalDayKey(date));
+  }
+  for (let time = start; time < end + 86400000; time += 86400000) {
+    dates.add(new Date(Math.min(time, end - 1)).toISOString().slice(0, 10));
+  }
+  const tracks = [];
+  for (const date of dates) {
+    try {
+      const list = JSON.parse(localStorage.getItem(key(`daily_${date}`)) || "[]");
+      if (Array.isArray(list)) tracks.push(...list);
+    } catch {}
+  }
+  return mergeListeningTracks(tracks, [getLastPlayed()]).filter(track => {
+    const listenedAt = getListenedAt(track);
+    return listenedAt >= start && listenedAt < end && !isBlockedItem(track);
+  });
+}
+
+export function getSpotifyDailyListening(accountId, now = Date.now()) {
+  const empty = { tracks: [], syncedAt: 0 };
+  if (!accountId) return empty;
   try {
-    const results = [];
-    const seen = new Set();
-    const now = Date.now();
-    for (let i = 0; i < days; i++) {
-      const d = new Date(now - i * 86400000).toISOString().slice(0, 10);
-      const raw = localStorage.getItem(key(`daily_${d}`));
-      if (raw) {
-        const list = JSON.parse(raw);
-        for (const t of list) {
-          if (t && t.id && !seen.has(t.id) && !isBlockedItem(t)) {
-            seen.add(t.id);
-            results.push(t);
-          }
-        }
-      }
-    }
-    const lastPlayed = getLastPlayed();
-    if (lastPlayed && lastPlayed.id && !seen.has(lastPlayed.id) && !isBlockedItem(lastPlayed)) {
-      seen.add(lastPlayed.id);
-      results.push(lastPlayed);
-    }
-    return results;
-  } catch { return []; }
+    const cached = JSON.parse(localStorage.getItem(key(`spotify_daily_${accountId}`)) || "null");
+    if (cached?.date !== getLocalDayKey(now) || !Array.isArray(cached.tracks)) return empty;
+    const { start, end } = getListeningDayRange(now);
+    return {
+      tracks: mergeListeningTracks(cached.tracks).filter(track => {
+        const listenedAt = Date.parse(track.played_at);
+        return listenedAt >= start && listenedAt < end;
+      }),
+      syncedAt: Number(cached.syncedAt) || 0,
+    };
+  } catch { return empty; }
+}
+
+export function saveSpotifyDailyListening(accountId, tracks, now = Date.now()) {
+  if (!accountId) return { tracks: [], syncedAt: 0 };
+  const { start, end } = getListeningDayRange(now);
+  const todayTracks = tracks.filter(track => {
+    const listenedAt = Date.parse(track?.played_at);
+    return listenedAt >= start && listenedAt < end;
+  });
+  const cached = {
+    date: getLocalDayKey(now),
+    tracks: mergeListeningTracks(todayTracks, getSpotifyDailyListening(accountId, now).tracks),
+    syncedAt: now,
+  };
+  localStorage.setItem(key(`spotify_daily_${accountId}`), JSON.stringify(cached));
+  return cached;
+}
+
+export function getDailyRoundupTracks(accountId, now = Date.now()) {
+  return mergeListeningTracks(getDailyListeningTracks(1, now), getSpotifyDailyListening(accountId, now).tracks);
 }

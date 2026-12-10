@@ -21,10 +21,21 @@ class MemoryStorage {
 
 globalThis.localStorage = new MemoryStorage();
 
-const { getBestScore, getCompletedRuns, getTopScores, saveScore } = await import("../src/services/storage.js");
+const { getBestScore, getCompletedRuns, getTopScores, saveScore, startOrResumeJourney, recordRunProgression } = await import("../src/services/storage.js");
 const { formatScorePoints } = await import("../src/game/scoring.js");
 
 test.beforeEach(() => localStorage.clear());
+
+test("an empty journey can recover its imported recordings and advance to the next playable file", () => {
+  const playlist = { id: "mix", name: "Mix" };
+  startOrResumeJourney(playlist, []);
+  const tracks = ["one", "two"].map(id => ({ id, name: id, playbackProvider: "local", localAudioUrl: "blob:" + id }));
+  const journey = startOrResumeJourney(playlist, tracks);
+  assert.equal(journey.tracks.length, 2);
+  const { nextTrack } = recordRunProgression("one", { cleared: true, totalScore: 4 }, playlist.id);
+  assert.equal(nextTrack.playbackProvider, "local");
+  assert.equal(nextTrack.localAudioUrl, "blob:two");
+});
 
 test("a new personal best preserves the cumulative play count", () => {
   saveScore("track-1", { totalScore: 10, cleared: false, rating: "D" });

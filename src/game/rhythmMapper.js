@@ -137,6 +137,34 @@ function sectionAt(sections, time) {
   return active;
 }
 
+// Ignore isolated attacks before the first repeating pulse. Compare adjacent
+// intervals so a soft or half-time opening can establish its own tempo.
+export function findRhythmStart(beats) {
+  for (let i = 0; i + 2 < beats.length; i++) {
+    const [a, b, c] = beats.slice(i, i + 3);
+    if ([a, b, c].some(beat => (beat.confidence ?? 1) < 0.25)) continue;
+    const first = b.start - a.start;
+    const second = c.start - b.start;
+    if (first >= 0.22 && first <= 1.5 && Math.abs(first - second) <= first * 0.22) return a.start;
+  }
+  return Infinity;
+}
+
+// Align the estimated chart once, on the player's audible cue. A run owns
+// its chart, so replaying can reuse the cue without accumulating offsets.
+export function cueEstimatedChart(game, cueTime) {
+  const offset = cueTime - game.rhythmStart;
+  game.rhythmStart = cueTime;
+  game.waitingForCue = false;
+  game.cueApplied = true;
+  game.beatDots = game.beatDots.map(dot => ({ ...dot, time: dot.time + offset }))
+    .filter(dot => dot.time < game.songDur);
+  game.pipeSchedule = game.pipeSchedule.filter(pipe => pipe.hitTime + offset < game.songDur)
+    .map(pipe => ({ ...pipe, time: pipe.time + offset, spawnTime: pipe.spawnTime + offset, hitTime: pipe.hitTime + offset }));
+  game.beats = game.beats.map(time => time + offset);
+  game.barStarts = game.barStarts.map(time => time + offset);
+}
+
 export function buildRhythmSchedule(analysis, features, difficulty, diffSettings, baseGap, trackId = "") {
   const beats = analysis?.beats || [];
   const bars = analysis?.bars || [];
@@ -158,8 +186,12 @@ export function buildRhythmSchedule(analysis, features, difficulty, diffSettings
       key: section.key,
     };
   });
-  const beatTypes = classifyBeats(beats, analysis?.segments || []);
-  const pulses = buildPlayablePulses(beats, bars, bpm, beatTypes);
+  const estimated = !!analysis?.meta?.synthetic || ["preview_analysis", "synthetic_with_bpm"].includes(analysis?.meta?.method);
+  const rhythmStart = estimated ? beats[0]?.start ?? 0 : findRhythmStart(beats);
+  const activeBeats = beats.filter(beat => beat.start >= rhythmStart);
+  const beatTypes = classifyBeats(activeBeats, analysis?.segments || []);
+  const pulses = buildPlayablePulses(activeBeats, bars, bpm, beatTypes)
+    .filter(pulse => pulse.time >= rhythmStart + tuning.approachTime);
   const physics = deriveRhythmPhysics(pulses, difficulty);
 
   // Approach time is independent from BPM. Music controls event timing while
@@ -233,7 +265,7 @@ export function buildRhythmSchedule(analysis, features, difficulty, diffSettings
     const gateEvery = energetic ? tuning.energeticGateEvery : tuning.gateEvery;
     const isEligibleAccent = dot.isDownbeat && gateCounter >= gateEvery - 1;
     if (gateCounter < gateEvery && !isEligibleAccent) continue;
-    if (dot.time < tuning.approachTime + 0.25) continue;
+    if (dot.time < rhythmStart + tuning.approachTime + 0.25) continue;
     if (dot.time - lastGateHitTime < minGateSeconds) continue;
 
     gateCounter = 0;
@@ -264,6 +296,8 @@ export function buildRhythmSchedule(analysis, features, difficulty, diffSettings
   }
 
   return {
+    rhythmStart,
+    estimated,
     schedule,
     beatDots,
     trailDots: [],

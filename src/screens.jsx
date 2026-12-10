@@ -15,6 +15,7 @@ export function SpotifyIcon({ size = 20, color = "#000" }) {
 export function SetupScreen({
   login,
   authError,
+  redirectInfo,
   onBack,
   userProfile,
   isConnected = false,
@@ -122,8 +123,16 @@ export function SetupScreen({
             </div>
 
             {authError && <div className="spotify-auth-error" role="alert" aria-live="polite" style={{ marginBottom: 14 }}>{authError}</div>}
+            {redirectInfo?.error && !authError && <div className="spotify-auth-error" role="alert" style={{ marginBottom: 14 }}>{redirectInfo.error}</div>}
 
-            <button className="sf-btn sf-login-btn btn-primary" onClick={handleLogin} disabled={isLoggingIn}
+            {redirectInfo?.uri && <details style={{ marginBottom: 14, fontSize: 12, lineHeight: 1.6 }}>
+              <summary style={{ cursor: "pointer" }}>Spotify says “No redirect URI”?</summary>
+              <p>Add this exact address to this app's Redirect URIs in the Spotify Developer Dashboard, then save and retry:</p>
+              <code style={{ display: "block", overflowWrap: "anywhere", userSelect: "all" }}>{redirectInfo.uri}</code>
+              <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener noreferrer" style={{ color: "var(--accent)" }}>Open Spotify Developer Dashboard</a>
+            </details>}
+
+            <button className="sf-btn sf-login-btn btn-primary" onClick={handleLogin} disabled={isLoggingIn || Boolean(redirectInfo?.error)}
               style={{ width: "100%", padding: 15, borderRadius: 10, fontSize: 13, cursor: isLoggingIn ? "wait" : "pointer", letterSpacing: 1.5, opacity: isLoggingIn ? 0.75 : 1 }}>
               <SpotifyIcon size={20} color="#ffffff" />
               {isLoggingIn ? "CONNECTING..." : "LOG IN WITH SPOTIFY"}
